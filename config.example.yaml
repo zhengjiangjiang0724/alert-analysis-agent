@@ -1,0 +1,106 @@
+# Alert Analysis Agent - Example Configuration
+# Copy this file to config.yaml and update with your values.
+
+# Server configuration
+server:
+  host: "0.0.0.0"
+  port: 8080
+  read_timeout: "30s"
+  write_timeout: "30s"
+  shutdown_timeout: "10s"
+
+# Logging configuration
+logging:
+  level: "info"          # debug, info, warn, error
+  format: "json"         # json or text
+  output: "stdout"       # stdout, stderr, or file path
+  file_path: ""          # path when output is a file
+
+# LLM provider configuration (used for alert analysis)
+llm:
+  provider: "openai"          # openai, anthropic, local
+  model: "gpt-4"
+  api_key: "sk-your-api-key-here"
+  api_base_url: ""            # override for local/custom endpoints
+  max_tokens: 4096
+  temperature: 0.2
+  timeout: "60s"
+
+# Alert source configuration
+alerts:
+  # Webhook endpoint for receiving alerts
+  webhook:
+    enabled: true
+    path: "/webhook/alerts"
+    # Shared secret for webhook signature verification (leave empty to disable)
+    shared_secret: "your-webhook-secret"
+
+  # Polling-based alert sources
+  sources:
+    - name: "prometheus"
+      type: "prometheus"
+      url: "http://prometheus:9090"
+      poll_interval: "30s"
+      # Optional basic auth
+      username: ""
+      password: ""
+
+    - name: "pagerduty"
+      type: "pagerduty"
+      api_token: "your-pagerduty-api-token"
+      poll_interval: "60s"
+
+# Runbook configuration
+runbooks:
+  # Directory containing runbook markdown files
+  directory: "./runbooks"
+  # Enable auto-loading runbooks into analysis context
+  auto_load: true
+
+# Analysis pipeline configuration
+analysis:
+  # Maximum concurrent analyses
+  max_concurrency: 10
+  # Timeout per analysis
+  timeout: "120s"
+  # Enable caching of analysis results
+  cache_enabled: true
+  cache_ttl: "5m"
+
+# Storage / persistence
+storage:
+  type: "sqlite"          # sqlite, postgres, memory
+  # SQLite-specific
+  sqlite_path: "./data/alert-agent.db"
+  # PostgreSQL-specific (used when type is postgres)
+  postgres_dsn: "postgres://user:pass@localhost:5432/alertagent?sslmode=disable"
+
+# Notification outputs (where to send analysis results)
+notifications:
+  - name: "slack"
+    type: "slack"
+    webhook_url: "YOUR_SLACK_WEBHOOK_URL"
+    channel: "#alerts-analysis"
+    enabled: true
+
+  - name: "pagerduty"
+    type: "pagerduty"
+    integration_key: "your-pagerduty-integration-key"
+    severity: "critical"
+    enabled: false
+
+  - name: "webhook"
+    type: "webhook"
+    url: "https://your-service.example.com/api/analysis-results"
+    headers:
+      Authorization: "Bearer your-token-here"
+    enabled: false
+
+# Metrics / observability
+metrics:
+  enabled: true
+  path: "/metrics"
+
+# Health check
+health:
+  path: "/health"

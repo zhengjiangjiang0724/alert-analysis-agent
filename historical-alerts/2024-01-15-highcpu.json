@@ -1,0 +1,27 @@
+{
+  "alertname": "HighCPUUsage",
+  "severity": "critical",
+  "status": "firing",
+  "labels": {
+    "alertname": "HighCPUUsage",
+    "severity": "critical",
+    "namespace": "production",
+    "pod": "api-server-7d8f9c-x2k4p",
+    "node": "worker-node-03",
+    "team": "backend"
+  },
+  "annotations": {
+    "summary": "High CPU usage detected on api-server pod",
+    "description": "CPU usage has exceeded 90% for more than 5 minutes on pod api-server-7d8f9c-x2k4p in namespace production.",
+    "runbook_url": "https://wiki.internal/runbooks/high-cpu",
+    "root_cause": "memory leak causing frequent GC, leading to CPU spike",
+    "resolution": "Identified unclosed HTTP connections causing memory leak. Rolled back to previous version and patched connection pool configuration."
+  },
+  "startsAt": "2024-01-15T10:30:00Z",
+  "endsAt": "2024-01-15T11:15:00Z",
+  "fingerprint": "a1b2c3d4e5f6",
+  "generatorURL": "http://prometheus.internal:9090/graph?g0.expr=rate(container_cpu_usage_seconds_total[5m])",
+  "namespace": "production",
+  "pod": "api-server-7d8f9c-x2k4p",
+  "node": "worker-node-03"
+}

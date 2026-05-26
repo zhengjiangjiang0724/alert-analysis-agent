@@ -1,0 +1,395 @@
+package session
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"go.uber.org/zap"
+)
+
+const (
+	indexFileName = "index.json"
+)
+
+// FileStore is a persistent session store that saves sessions as JSON files
+// on disk. It uses atomic writes (temp file + rename) for durability and
+// maintains an index file for efficient lookups by alert ID.
+type FileStore struct {
+	dir    string
+	logger *zap.Logger
+	mu     sync.RWMutex
+	index  map[string][]string // alertID -> []sessionID
+}
+
+// FileStoreOption is a functional option for configuring FileStore.
+type FileStoreOption func(*FileStore)
+
+// WithFileStoreLogger sets the logger for the file store.
+func WithFileStoreLogger(logger *zap.Logger) FileStoreOption {
+	return func(fs *FileStore) {
+		fs.logger = logger
+	}
+}
+
+// NewFileStore creates a new file-based session store in the given directory.
+// The directory is created if it does not exist.
+func NewFileStore(dir string, opts ...FileStoreOption) (*FileStore, error) {
+	if dir == "" {
+		return nil, fmt.Errorf("directory path must not be empty")
+	}
+
+	// Ensure the directory exists.
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return nil, fmt.Errorf("failed to create session directory %s: %w", dir, err)
+	}
+
+	store := &FileStore{
+		dir:    dir,
+		logger: zap.NewNop(),
+		index:  make(map[string][]string),
+	}
+
+	for _, opt := range opts {
+		opt(store)
+	}
+
+	// Load existing index from disk.
+	if err := store.loadIndex(); err != nil {
+		store.logger.Warn("failed to load session index, rebuilding from disk",
+			zap.Error(err),
+		)
+		if err := store.rebuildIndex(); err != nil {
+			return nil, fmt.Errorf("failed to rebuild session index: %w", err)
+		}
+	} else if len(store.index) == 0 {
+		// Index file may not exist (loadIndex returns nil for missing file).
+		// Check if there are session files on disk that need indexing.
+		if store.hasSessionFiles() {
+			if err := store.rebuildIndex(); err != nil {
+				return nil, fmt.Errorf("failed to rebuild session index: %w", err)
+			}
+		}
+	}
+
+	store.logger.Info("file session store initialized",
+		zap.String("directory", dir),
+		zap.Int("existing_sessions", store.countSessions()),
+	)
+
+	return store, nil
+}
+
+// Create persists a new session as a JSON file on disk.
+func (fs *FileStore) Create(ctx context.Context, s *Session) (*Session, error) {
+	if s == nil {
+		return nil, fmt.Errorf("session must not be nil")
+	}
+
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+
+	if s.ID == "" {
+		s.ID = generateID()
+	}
+
+	now := time.Now().UTC()
+	if s.CreatedAt.IsZero() {
+		s.CreatedAt = now
+	}
+	s.UpdatedAt = now
+
+	if s.Messages == nil {
+		s.Messages = make([]Message, 0)
+	}
+	if s.Metadata == nil {
+		s.Metadata = make(map[string]string)
+	}
+
+	if err := fs.writeSession(s); err != nil {
+		return nil, fmt.Errorf("failed to write session file: %w", err)
+	}
+
+	// Update the in-memory index.
+	fs.addToIndex(s.AlertID, s.ID)
+
+	fs.logger.Debug("session created on disk",
+		zap.String("session_id", s.ID),
+		zap.String("alert_id", s.AlertID),
+	)
+
+	return s, nil
+}
+
+// Get retrieves a session by ID from disk.
+func (fs *FileStore) Get(ctx context.Context, id string) (*Session, error) {
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
+
+	return fs.readSession(id)
+}
+
+// Append adds a message to an existing session on disk.
+func (fs *FileStore) Append(ctx context.Context, id string, msg Message) error {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+
+	s, err := fs.readSession(id)
+	if err != nil {
+		return fmt.Errorf("failed to read session: %w", err)
+	}
+
+	s.Messages = append(s.Messages, msg)
+	s.UpdatedAt = time.Now().UTC()
+
+	if err := fs.writeSession(s); err != nil {
+		return fmt.Errorf("failed to write updated session: %w", err)
+	}
+
+	fs.logger.Debug("message appended to session on disk",
+		zap.String("session_id", id),
+		zap.String("role", msg.Role),
+		zap.Int("message_count", len(s.Messages)),
+	)
+
+	return nil
+}
+
+// List returns all sessions for the given alert ID using the index.
+func (fs *FileStore) List(ctx context.Context, alertID string) ([]Session, error) {
+	fs.mu.RLock()
+	sessionIDs := fs.index[alertID]
+	fs.mu.RUnlock()
+
+	var result []Session
+	for _, id := range sessionIDs {
+		fs.mu.RLock()
+		s, err := fs.readSession(id)
+		fs.mu.RUnlock()
+		if err != nil {
+			fs.logger.Warn("failed to read session during list",
+				zap.String("session_id", id),
+				zap.Error(err),
+			)
+			continue
+		}
+		result = append(result, *s)
+	}
+
+	return result, nil
+}
+
+// Delete removes a session file from disk and updates the index.
+func (fs *FileStore) Delete(ctx context.Context, id string) error {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+
+	// Read session first to get alertID for index cleanup.
+	s, err := fs.readSession(id)
+	if err != nil {
+		return fmt.Errorf("session not found: %s", id)
+	}
+
+	// Remove the session file.
+	filePath := fs.sessionPath(id)
+	if err := os.Remove(filePath); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("failed to remove session file: %w", err)
+	}
+
+	// Update the index.
+	fs.removeFromIndex(s.AlertID, id)
+	if err := fs.saveIndex(); err != nil {
+		fs.logger.Warn("failed to persist index after delete",
+			zap.Error(err),
+		)
+	}
+
+	fs.logger.Debug("session deleted from disk",
+		zap.String("session_id", id),
+	)
+
+	return nil
+}
+
+// sessionPath returns the file path for a given session ID.
+func (fs *FileStore) sessionPath(id string) string {
+	return filepath.Join(fs.dir, id+".json")
+}
+
+// indexPath returns the file path for the index file.
+func (fs *FileStore) indexPath() string {
+	return filepath.Join(fs.dir, indexFileName)
+}
+
+// writeSession atomically writes a session to disk using a temp file and rename.
+func (fs *FileStore) writeSession(s *Session) error {
+	data, err := json.MarshalIndent(s, "", "  ")
+	if err != nil {
+		return fmt.Errorf("failed to marshal session: %w", err)
+	}
+
+	filePath := fs.sessionPath(s.ID)
+	tmpPath := filePath + ".tmp"
+
+	// Write to temporary file first.
+	if err := os.WriteFile(tmpPath, data, 0644); err != nil {
+		return fmt.Errorf("failed to write temp file: %w", err)
+	}
+
+	// Atomic rename for durability.
+	if err := os.Rename(tmpPath, filePath); err != nil {
+		// Clean up temp file on failure.
+		os.Remove(tmpPath)
+		return fmt.Errorf("failed to rename temp file: %w", err)
+	}
+
+	// Persist the index after a successful write.
+	if err := fs.saveIndex(); err != nil {
+		fs.logger.Warn("failed to persist index after write",
+			zap.Error(err),
+		)
+	}
+
+	return nil
+}
+
+// readSession loads a session from its JSON file on disk.
+func (fs *FileStore) readSession(id string) (*Session, error) {
+	filePath := fs.sessionPath(id)
+
+	data, err := os.ReadFile(filePath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, fmt.Errorf("session not found: %s", id)
+		}
+		return nil, fmt.Errorf("failed to read session file: %w", err)
+	}
+
+	var s Session
+	if err := json.Unmarshal(data, &s); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal session %s: %w", id, err)
+	}
+
+	return &s, nil
+}
+
+// saveIndex persists the in-memory alert-to-session index to disk atomically.
+func (fs *FileStore) saveIndex() error {
+	data, err := json.MarshalIndent(fs.index, "", "  ")
+	if err != nil {
+		return fmt.Errorf("failed to marshal index: %w", err)
+	}
+
+	indexPath := fs.indexPath()
+	tmpPath := indexPath + ".tmp"
+
+	if err := os.WriteFile(tmpPath, data, 0644); err != nil {
+		return fmt.Errorf("failed to write index temp file: %w", err)
+	}
+
+	if err := os.Rename(tmpPath, indexPath); err != nil {
+		os.Remove(tmpPath)
+		return fmt.Errorf("failed to rename index temp file: %w", err)
+	}
+
+	return nil
+}
+
+// loadIndex reads the index file from disk into memory.
+func (fs *FileStore) loadIndex() error {
+	data, err := os.ReadFile(fs.indexPath())
+	if err != nil {
+		if os.IsNotExist(err) {
+			// No index file yet; start fresh.
+			return nil
+		}
+		return fmt.Errorf("failed to read index file: %w", err)
+	}
+
+	var idx map[string][]string
+	if err := json.Unmarshal(data, &idx); err != nil {
+		return fmt.Errorf("failed to unmarshal index: %w", err)
+	}
+
+	fs.index = idx
+	return nil
+}
+
+// rebuildIndex scans all session files on disk and reconstructs the index.
+func (fs *FileStore) rebuildIndex() error {
+	fs.index = make(map[string][]string)
+
+	entries, err := os.ReadDir(fs.dir)
+	if err != nil {
+		return fmt.Errorf("failed to read session directory: %w", err)
+	}
+
+	for _, entry := range entries {
+		if entry.IsDir() || entry.Name() == indexFileName || filepath.Ext(entry.Name()) != ".json" {
+			continue
+		}
+
+		// Strip .json extension to get session ID.
+		id := entry.Name()[:len(entry.Name())-5]
+
+		s, err := fs.readSession(id)
+		if err != nil {
+			fs.logger.Warn("skipping unreadable session file during index rebuild",
+				zap.String("file", entry.Name()),
+				zap.Error(err),
+			)
+			continue
+		}
+
+		fs.addToIndex(s.AlertID, s.ID)
+	}
+
+	// Persist the rebuilt index.
+	return fs.saveIndex()
+}
+
+// addToIndex adds a session ID to the alert ID index.
+func (fs *FileStore) addToIndex(alertID, sessionID string) {
+	fs.index[alertID] = append(fs.index[alertID], sessionID)
+}
+
+// removeFromIndex removes a session ID from the alert ID index.
+func (fs *FileStore) removeFromIndex(alertID, sessionID string) {
+	ids := fs.index[alertID]
+	for i, id := range ids {
+		if id == sessionID {
+			fs.index[alertID] = append(ids[:i], ids[i+1:]...)
+			break
+		}
+	}
+	if len(fs.index[alertID]) == 0 {
+		delete(fs.index, alertID)
+	}
+}
+
+// countSessions returns the total number of sessions across all alert IDs.
+func (fs *FileStore) countSessions() int {
+	count := 0
+	for _, ids := range fs.index {
+		count += len(ids)
+	}
+	return count
+}
+
+// hasSessionFiles checks whether the session directory contains any .json session files.
+func (fs *FileStore) hasSessionFiles() bool {
+	entries, err := os.ReadDir(fs.dir)
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() && entry.Name() != indexFileName && filepath.Ext(entry.Name()) == ".json" {
+			return true
+		}
+	}
+	return false
+}

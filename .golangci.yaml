@@ -1,0 +1,86 @@
+# golangci-lint configuration for Go 1.22+
+# https://golangci-lint.run/usage/configuration/
+
+run:
+  timeout: 5m
+  go: "1.22"
+
+linters:
+  enable:
+    - errcheck
+    - gosimple
+    - govet
+    - ineffassign
+    - staticcheck
+    - unused
+    - gocyclo
+    - gofmt
+    - goimports
+    - misspell
+    - revive
+
+linters-settings:
+  gocyclo:
+    # Minimal code complexity to report (default 30, recommended 10-20)
+    min-complexity: 15
+
+  goimports:
+    # Put imports beginning with prefix after 3rd-party packages
+    local-prefixes: "github.com/yourorg/alert-analysis-agent"
+
+  misspell:
+    # Correct spellings for locale preferences
+    locale: US
+
+  revive:
+    confidence: 0.8
+    rules:
+      - name: exported
+        arguments:
+          - disableStutteringCheck
+      - name: blank-imports
+      - name: context-as-argument
+      - name: context-keys-type
+      - name: dot-imports
+      - name: error-return
+      - name: error-strings
+      - name: error-naming
+      - name: if-return
+      - name: increment-decrement
+      - name: var-naming
+      - name: var-declaration
+      - name: package-comments
+      - name: range
+      - name: receiver-naming
+      - name: time-naming
+      - name: unexported-return
+      - name: indent-error-flow
+      - name: errorf
+      - name: empty-block
+      - name: superfluous-else
+      - name: unreachable-code
+      - name: redefines-builtin-id
+
+  govet:
+    enable-all: true
+    disable:
+      - fieldalignment  # too strict for most use cases
+
+issues:
+  # Maximum issues count per linter (0 = unlimited)
+  max-issues-per-linter: 0
+  # Maximum count of issues with the same text
+  max-same-issues: 0
+
+  exclude-rules:
+    # Exclude some linters from running on tests files
+    - path: _test\.go
+      linters:
+        - gocyclo
+        - errcheck
+        - revive
+
+    # Exclude known false positives
+    - text: "G104:"
+      linters:
+        - gosec
