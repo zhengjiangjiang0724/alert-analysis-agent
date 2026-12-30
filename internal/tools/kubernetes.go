@@ -3,12 +3,24 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/components/tool/utils"
 )
+
+// ErrKubernetesNotConfigured is returned when the kubernetes_status tool is invoked
+// without a real Kubernetes client and without explicit mock opt-in.
+var ErrKubernetesNotConfigured = errors.New("tool unavailable: kubernetes integration not configured")
+
+// KubernetesConfig holds settings injected into the Kubernetes status tool.
+type KubernetesConfig struct {
+	Kubeconfig string
+	InCluster  bool
+	AllowMock  bool
+}
 
 // kubernetesQueryInput defines the input parameters for Kubernetes status queries.
 type kubernetesQueryInput struct {
@@ -29,16 +41,33 @@ type kubernetesResult struct {
 	Message   string            `json:"message,omitempty"`
 }
 
-// NewKubernetesQueryTool creates a tool that queries Kubernetes cluster status.
+// NewKubernetesQueryTool creates a Kubernetes status tool with mock disabled by default.
+// Because real client-go integration is not yet wired, invoking this tool returns
+// ErrKubernetesNotConfigured unless constructed via NewKubernetesQueryToolWithConfig
+// with AllowMock: true.
 func NewKubernetesQueryTool() (tool.BaseTool, error) {
+	return NewKubernetesQueryToolWithConfig(KubernetesConfig{AllowMock: false})
+}
+
+// NewKubernetesQueryToolWithConfig creates a Kubernetes status tool gated by cfg.AllowMock.
+func NewKubernetesQueryToolWithConfig(cfg KubernetesConfig) (tool.BaseTool, error) {
 	return utils.InferTool(
 		"kubernetes_status",
 		"Query Kubernetes cluster status for pods, nodes, events, and deployments. Use this to investigate alert-related infrastructure issues.",
-		kubernetesQueryHandler,
+		func(ctx context.Context, input *kubernetesQueryInput) (string, error) {
+			if !cfg.AllowMock {
+				return "", ErrKubernetesNotConfigured
+			}
+			return kubernetesMockQueryHandler(ctx, input)
+		},
 	)
 }
 
-func kubernetesQueryHandler(ctx context.Context, input *kubernetesQueryInput) (string, error) {
+func kubernetesMockQueryHandler(ctx context.Context, input *kubernetesQueryInput) (string, error) {
+	if input == nil {
+		input = &kubernetesQueryInput{}
+	}
+
 	namespace := input.Namespace
 	if namespace == "" {
 		namespace = "default"
@@ -48,11 +77,6 @@ func kubernetesQueryHandler(ctx context.Context, input *kubernetesQueryInput) (s
 	if resourceType == "" {
 		resourceType = "pod"
 	}
-
-	// MVP implementation: returns mock data based on resource type.
-	// In production, replace with client-go calls:
-	//   clientset, err := kubernetes.NewForConfig(config)
-	//   pods, err := clientset.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{})
 
 	var results []kubernetesResult
 
@@ -77,8 +101,7 @@ func kubernetesQueryHandler(ctx context.Context, input *kubernetesQueryInput) (s
 	return string(output), nil
 }
 
-// queryPodStatus returns pod status information.
-// TODO: Replace with actual client-go implementation.
+// queryPodStatus returns synthetic mock pod status information (only when AllowMock is true).
 func queryPodStatus(_ context.Context, namespace, podName string) []kubernetesResult {
 	if podName != "" {
 		return []kubernetesResult{
@@ -99,12 +122,11 @@ func queryPodStatus(_ context.Context, namespace, podName string) []kubernetesRe
 					"Pulled: Container image already present",
 					"Started: Started container",
 				},
-				Message: "Pod is running normally. Replace with real client-go data.",
+				Message: "Mock data (kubernetes.allow_mock=true): replace with real client-go data.",
 			},
 		}
 	}
 
-	// List pods in namespace (mock)
 	return []kubernetesResult{
 		{
 			Kind:      "Pod",
@@ -112,7 +134,7 @@ func queryPodStatus(_ context.Context, namespace, podName string) []kubernetesRe
 			Namespace: namespace,
 			Phase:     "Running",
 			Status:    "healthy",
-			Message:   "Mock data: replace with client-go PodList",
+			Message:   "Mock data (kubernetes.allow_mock=true): replace with client-go PodList",
 		},
 		{
 			Kind:      "Pod",
@@ -120,12 +142,12 @@ func queryPodStatus(_ context.Context, namespace, podName string) []kubernetesRe
 			Namespace: namespace,
 			Phase:     "Running",
 			Status:    "healthy",
-			Message:   "Mock data: replace with client-go PodList",
+			Message:   "Mock data (kubernetes.allow_mock=true): replace with client-go PodList",
 		},
 	}
 }
 
-// queryNodeStatus returns node status information.
+// queryNodeStatus returns synthetic mock node status information.
 func queryNodeStatus(_ context.Context) []kubernetesResult {
 	return []kubernetesResult{
 		{
@@ -137,12 +159,12 @@ func queryNodeStatus(_ context.Context) []kubernetesResult {
 				"memory_allocatable": "16Gi",
 				"pods_allocatable":   "110",
 			},
-			Message: "Mock data: replace with client-go NodeList",
+			Message: "Mock data (kubernetes.allow_mock=true): replace with client-go NodeList",
 		},
 	}
 }
 
-// queryEvents returns events related to a namespace or pod.
+// queryEvents returns synthetic mock events related to a namespace or pod.
 func queryEvents(_ context.Context, namespace, podName string) []kubernetesResult {
 	target := namespace
 	if podName != "" {
@@ -159,12 +181,12 @@ func queryEvents(_ context.Context, namespace, podName string) []kubernetesResul
 				fmt.Sprintf("Normal Pulled: Container image pulled for %s", target),
 				fmt.Sprintf("Normal Started: Container started for %s", target),
 			},
-			Message: "Mock data: replace with client-go EventList",
+			Message: "Mock data (kubernetes.allow_mock=true): replace with client-go EventList",
 		},
 	}
 }
 
-// queryDeploymentStatus returns deployment status information.
+// queryDeploymentStatus returns synthetic mock deployment status information.
 func queryDeploymentStatus(_ context.Context, namespace string) []kubernetesResult {
 	return []kubernetesResult{
 		{
@@ -173,11 +195,11 @@ func queryDeploymentStatus(_ context.Context, namespace string) []kubernetesResu
 			Namespace: namespace,
 			Status:    "Available",
 			Resources: map[string]string{
-				"replicas":          "3",
-				"ready_replicas":    "3",
+				"replicas":           "3",
+				"ready_replicas":     "3",
 				"available_replicas": "3",
 			},
-			Message: "Mock data: replace with client-go DeploymentList",
+			Message: "Mock data (kubernetes.allow_mock=true): replace with client-go DeploymentList",
 		},
 	}
 }

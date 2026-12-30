@@ -1,11 +1,29 @@
 package session
 
 import (
+	"context"
 	"fmt"
 	"time"
 
 	"github.com/cloudwego/eino/schema"
 )
+
+type alertIDContextKey struct{}
+
+// ContextWithAlertID attaches an alert ID to ctx so session creation paths can
+// associate a newly created session with a specific alert.
+func ContextWithAlertID(ctx context.Context, alertID string) context.Context {
+	return context.WithValue(ctx, alertIDContextKey{}, alertID)
+}
+
+// AlertIDFromContext extracts an alert ID previously attached via ContextWithAlertID.
+func AlertIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(alertIDContextKey{}).(string)
+	return v
+}
 
 // NewSession creates a new session for the given alert ID with default values.
 // The session is assigned a unique ID and timestamps are initialized.
