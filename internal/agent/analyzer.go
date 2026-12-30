@@ -19,6 +19,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/sre/alert-analysis-agent/internal/config"
+	"github.com/sre/alert-analysis-agent/internal/metrics"
 	"github.com/sre/alert-analysis-agent/internal/model"
 	"github.com/sre/alert-analysis-agent/internal/tools"
 )
@@ -231,8 +232,12 @@ func buildChatModel(ctx context.Context, cfg *config.Config) (einomodel.ToolCall
 // incidents are never poisoned with synthetic healthy responses.
 func buildBaseTools(cfg *config.Config, logger *zap.Logger) ([]tool.BaseTool, error) {
 	promTool, err := tools.NewPrometheusQueryToolWithConfig(tools.PrometheusConfig{
-		Address: cfg.Prometheus.Address,
-		Timeout: cfg.Prometheus.Timeout,
+		Address:           cfg.Prometheus.Address,
+		Timeout:           cfg.Prometheus.Timeout,
+		BearerToken:       cfg.Prometheus.BearerToken,
+		BasicAuthUser:     cfg.Prometheus.BasicAuthUser,
+		BasicAuthPassword: cfg.Prometheus.BasicAuthPassword,
+		Headers:           cfg.Prometheus.Headers,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to create prometheus query tool: %w", err)
@@ -458,6 +463,15 @@ func collectAgentResponse(ctx context.Context, events *adk.AsyncIterator[*adk.Ag
 // Analyze processes a single alert through the LLM agent and returns a structured
 // analysis result. It applies a context timeout to prevent unbounded execution.
 func (a *AlertAnalyzer) Analyze(ctx context.Context, alert model.Alert) (*model.AnalysisResult, error) {
+	start := time.Now()
+	result, err := a.analyzePrompt(ctx, alert, buildAlertPrompt(&alert))
+	metrics.RecordAnalysis("v1", time.Since(start), err)
+	return result, err
+}
+
+// analyzePrompt executes the V1 runner with a caller-provided prompt while
+// attaching alert metadata and handling fallback parsing consistently.
+func (a *AlertAnalyzer) analyzePrompt(ctx context.Context, alert model.Alert, prompt string) (*model.AnalysisResult, error) {
 	a.logger.Info("starting alert analysis",
 		zap.String("alert_name", alert.AlertName),
 		zap.String("severity", alert.Severity),
@@ -473,9 +487,6 @@ func (a *AlertAnalyzer) Analyze(ctx context.Context, alert model.Alert) (*model.
 	}
 	ctx, cancel := context.WithTimeout(ctx, analysisTimeout)
 	defer cancel()
-
-	// Build the user prompt from alert metadata.
-	prompt := buildAlertPrompt(&alert)
 
 	a.logger.Debug("sending prompt to agent",
 		zap.Int("prompt_length", len(prompt)),

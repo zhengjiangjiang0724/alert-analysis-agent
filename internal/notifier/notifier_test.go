@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -62,10 +65,10 @@ func newTestResult() *model.AnalysisResult {
 
 func TestNewNotifier(t *testing.T) {
 	tests := []struct {
-		name      string
-		cfg       Config
-		wantErr   bool
-		wantType  string
+		name     string
+		cfg      Config
+		wantErr  bool
+		wantType string
 	}{
 		{
 			name: "feishu notifier",
@@ -216,13 +219,15 @@ func TestFeishuNotifier_Send(t *testing.T) {
 	defer server.Close()
 
 	logger := zap.NewNop()
-	notifier := &FeishuNotifier{
-		webhookURL: server.URL,
-		timeout:    5 * time.Second,
-		logger:     logger,
-	}
+	notifier, err := NewNotifier(Config{
+		WebhookURL: server.URL,
+		Platform:   "feishu",
+		Enabled:    true,
+		Timeout:    5 * time.Second,
+	}, WithLogger(logger), WithAllowPrivateIPs(true), WithBaseBackoff(5*time.Millisecond))
+	require.NoError(t, err)
 
-	err := notifier.Send(context.Background(), newTestResult())
+	err = notifier.Send(context.Background(), newTestResult())
 	require.NoError(t, err)
 
 	// Verify message structure
@@ -262,13 +267,15 @@ func TestSlackNotifier_Send(t *testing.T) {
 	defer server.Close()
 
 	logger := zap.NewNop()
-	notifier := &SlackNotifier{
-		webhookURL: server.URL,
-		timeout:    5 * time.Second,
-		logger:     logger,
-	}
+	notifier, err := NewNotifier(Config{
+		WebhookURL: server.URL,
+		Platform:   "slack",
+		Enabled:    true,
+		Timeout:    5 * time.Second,
+	}, WithLogger(logger), WithAllowPrivateIPs(true), WithBaseBackoff(5*time.Millisecond))
+	require.NoError(t, err)
 
-	err := notifier.Send(context.Background(), newTestResult())
+	err = notifier.Send(context.Background(), newTestResult())
 	require.NoError(t, err)
 
 	blocks, ok := receivedBody["blocks"].([]interface{})
@@ -321,13 +328,15 @@ func TestDingTalkNotifier_Send(t *testing.T) {
 	defer server.Close()
 
 	logger := zap.NewNop()
-	notifier := &DingTalkNotifier{
-		webhookURL: server.URL,
-		timeout:    5 * time.Second,
-		logger:     logger,
-	}
+	notifier, err := NewNotifier(Config{
+		WebhookURL: server.URL,
+		Platform:   "dingtalk",
+		Enabled:    true,
+		Timeout:    5 * time.Second,
+	}, WithLogger(logger), WithAllowPrivateIPs(true), WithBaseBackoff(5*time.Millisecond))
+	require.NoError(t, err)
 
-	err := notifier.Send(context.Background(), newTestResult())
+	err = notifier.Send(context.Background(), newTestResult())
 	require.NoError(t, err)
 
 	assert.Equal(t, "markdown", receivedBody["msgtype"])
@@ -355,8 +364,9 @@ func TestMultiNotifier_Send_AllSucceed(t *testing.T) {
 	defer server.Close()
 
 	logger := zap.NewNop()
-	n1 := &FeishuNotifier{webhookURL: server.URL, timeout: 5 * time.Second, logger: logger}
-	n2 := &SlackNotifier{webhookURL: server.URL, timeout: 5 * time.Second, logger: logger}
+	testClient := newPooledHTTPClient(true)
+	n1 := &FeishuNotifier{webhookURL: server.URL, timeout: 5 * time.Second, client: testClient, logger: logger}
+	n2 := &SlackNotifier{webhookURL: server.URL, timeout: 5 * time.Second, client: testClient, logger: logger}
 
 	multi := NewMultiNotifier(n1, n2)
 	err := multi.Send(context.Background(), newTestResult())
@@ -376,8 +386,9 @@ func TestMultiNotifier_Send_PartialFailure(t *testing.T) {
 	defer failServer.Close()
 
 	logger := zap.NewNop()
-	n1 := &FeishuNotifier{webhookURL: successServer.URL, timeout: 5 * time.Second, logger: logger}
-	n2 := &SlackNotifier{webhookURL: failServer.URL, timeout: 5 * time.Second, logger: logger}
+	testClient := newPooledHTTPClient(true)
+	n1 := &FeishuNotifier{webhookURL: successServer.URL, timeout: 5 * time.Second, client: testClient, logger: logger}
+	n2 := &SlackNotifier{webhookURL: failServer.URL, timeout: 5 * time.Second, client: testClient, logger: logger}
 
 	multi := NewMultiNotifier(n1, n2)
 	err := multi.Send(context.Background(), newTestResult())
@@ -538,3 +549,319 @@ var (
 	_ Notifier = (*SlackNotifier)(nil)
 	_ Notifier = (*DingTalkNotifier)(nil)
 )
+
+// ---------------------------------------------------------------------------
+// Slice 2: Nil guard, HTTP 200 business errors, Card schema, Signing, SSRF, Race, Policy
+// ---------------------------------------------------------------------------
+
+func TestNotifiers_NilAlertDoesNotPanic(t *testing.T) {
+	testClient := newPooledHTTPClient(true)
+	notifiers := []Notifier{
+		&FeishuNotifier{webhookURL: "http://127.0.0.1:1", client: testClient, logger: zap.NewNop()},
+		&SlackNotifier{webhookURL: "http://127.0.0.1:1", client: testClient, logger: zap.NewNop()},
+		&DingTalkNotifier{webhookURL: "http://127.0.0.1:1", client: testClient, logger: zap.NewNop()},
+	}
+
+	for _, n := range notifiers {
+		assert.NotPanics(t, func() {
+			err := n.Send(context.Background(), nil)
+			assert.Error(t, err)
+		})
+		assert.NotPanics(t, func() {
+			err := n.Send(context.Background(), &model.AnalysisResult{Alert: nil})
+			assert.Error(t, err)
+		})
+	}
+}
+
+func TestFeishuNotifier_HTTP200BusinessErrorReturnsError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"code":19024,"msg":"Key Words Not Found"}`))
+	}))
+	defer srv.Close()
+
+	n, err := NewNotifier(Config{
+		WebhookURL: srv.URL,
+		Platform:   "feishu",
+		Enabled:    true,
+		Timeout:    2 * time.Second,
+	}, WithAllowPrivateIPs(true), WithBaseBackoff(5*time.Millisecond))
+	require.NoError(t, err)
+
+	err = n.Send(context.Background(), newTestResult())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "19024")
+}
+
+func TestDingTalkNotifier_HTTP200BusinessErrorReturnsError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"errcode":310000,"errmsg":"sign not match"}`))
+	}))
+	defer srv.Close()
+
+	n, err := NewNotifier(Config{
+		WebhookURL: srv.URL,
+		Platform:   "dingtalk",
+		Enabled:    true,
+		Timeout:    2 * time.Second,
+	}, WithAllowPrivateIPs(true), WithBaseBackoff(5*time.Millisecond))
+	require.NoError(t, err)
+
+	err = n.Send(context.Background(), newTestResult())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "310000")
+}
+
+func TestFeishuNotifier_NoteCardSchemaMatchesSpec(t *testing.T) {
+	fn := &FeishuNotifier{logger: zap.NewNop()}
+	card := fn.buildCard(newTestResult())
+
+	raw, err := json.Marshal(card)
+	require.NoError(t, err)
+
+	var decoded struct {
+		Elements []map[string]any `json:"elements"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &decoded))
+	require.NotEmpty(t, decoded.Elements)
+
+	note := decoded.Elements[len(decoded.Elements)-1]
+	assert.Equal(t, "note", note["tag"])
+
+	noteElems, ok := note["elements"].([]any)
+	require.True(t, ok)
+	require.Len(t, noteElems, 1)
+
+	elem, ok := noteElems[0].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, "plain_text", elem["tag"])
+	assert.Contains(t, elem["content"], "分析时间:")
+	_, hasNestedText := elem["text"]
+	assert.False(t, hasNestedText, "note.elements item must NOT contain nested 'text' object")
+}
+
+func TestFeishuAndDingTalk_HMACSigning(t *testing.T) {
+	t.Run("feishu signing adds timestamp and valid sign", func(t *testing.T) {
+		var body map[string]any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			data, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(data, &body)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"code":0,"msg":"ok"}`))
+		}))
+		defer srv.Close()
+
+		const secret = "feishu-test-secret"
+		n, err := NewNotifier(Config{
+			WebhookURL: srv.URL,
+			Platform:   "feishu",
+			Secret:     secret,
+			Enabled:    true,
+		}, WithAllowPrivateIPs(true))
+		require.NoError(t, err)
+
+		require.NoError(t, n.Send(context.Background(), newTestResult()))
+		tsStr, _ := body["timestamp"].(string)
+		signGot, _ := body["sign"].(string)
+		require.NotEmpty(t, tsStr)
+		require.NotEmpty(t, signGot)
+
+		ts, err := strconv.ParseInt(tsStr, 10, 64)
+		require.NoError(t, err)
+		assert.Equal(t, signFeishu(secret, ts), signGot)
+	})
+
+	t.Run("dingtalk signing appends timestamp and valid sign query params", func(t *testing.T) {
+		var gotTS, gotSign string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotTS = r.URL.Query().Get("timestamp")
+			gotSign = r.URL.Query().Get("sign")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"errcode":0,"errmsg":"ok"}`))
+		}))
+		defer srv.Close()
+
+		const secret = "dingtalk-test-secret"
+		n, err := NewNotifier(Config{
+			WebhookURL: srv.URL + "/robot/send?access_token=dummy",
+			Platform:   "dingtalk",
+			Secret:     secret,
+			Enabled:    true,
+		}, WithAllowPrivateIPs(true))
+		require.NoError(t, err)
+
+		require.NoError(t, n.Send(context.Background(), newTestResult()))
+		require.NotEmpty(t, gotTS)
+		require.NotEmpty(t, gotSign)
+
+		ts, err := strconv.ParseInt(gotTS, 10, 64)
+		require.NoError(t, err)
+		signedURL, err := signDingTalkURL(srv.URL+"/robot/send?access_token=dummy", secret, ts)
+		require.NoError(t, err)
+		assert.Contains(t, signedURL, "timestamp="+gotTS)
+	})
+}
+
+func TestSSRFProtection_BlocksMetadataAndLoopbackByDefault(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	// Default NewNotifier must block 127.0.0.1 loopback.
+	loopbackNotifier, err := NewNotifier(Config{
+		WebhookURL: srv.URL,
+		Platform:   "slack",
+		Enabled:    true,
+		Timeout:    2 * time.Second,
+	})
+	require.NoError(t, err)
+
+	err = loopbackNotifier.Send(context.Background(), newTestResult())
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrSSRFBlocked)
+
+	// Default NewNotifier must block cloud metadata IP 169.254.169.254.
+	metaNotifier, err := NewNotifier(Config{
+		WebhookURL: "http://169.254.169.254/latest/meta-data/",
+		Platform:   "slack",
+		Enabled:    true,
+		Timeout:    2 * time.Second,
+	})
+	require.NoError(t, err)
+
+	err = metaNotifier.Send(context.Background(), newTestResult())
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrSSRFBlocked)
+
+	// Verify ValidateOutboundIP blocks all private/internal/link-local/multicast/unspecified ranges.
+	blockedIPs := []string{
+		"127.0.0.1",
+		"::1",
+		"10.0.0.1",
+		"172.16.0.1",
+		"192.168.1.1",
+		"169.254.169.254",
+		"fe80::1",
+		"fc00::1",
+		"100.100.100.200",
+		"224.0.0.1",
+		"0.0.0.0",
+	}
+	for _, raw := range blockedIPs {
+		ip := net.ParseIP(raw)
+		require.NotNil(t, ip, "failed to parse IP %s", raw)
+		assert.ErrorIs(t, ValidateOutboundIP(ip), ErrSSRFBlocked, "IP %s must be blocked", raw)
+	}
+	assert.NoError(t, ValidateOutboundIP(net.ParseIP("8.8.8.8")), "public IP should be allowed")
+}
+
+func TestSendWithRetry_PerAttemptTimeoutDoesNotStarveRetries(t *testing.T) {
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := attempts.Add(1)
+		if n == 1 {
+			// Slow first attempt exceeds per-attempt timeout.
+			time.Sleep(150 * time.Millisecond)
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`ok`))
+	}))
+	defer srv.Close()
+
+	n, err := NewNotifier(Config{
+		WebhookURL: srv.URL,
+		Platform:   "slack",
+		Enabled:    true,
+		Timeout:    60 * time.Millisecond,
+	}, WithAllowPrivateIPs(true), WithBaseBackoff(10*time.Millisecond))
+	require.NoError(t, err)
+
+	err = n.Send(context.Background(), newTestResult())
+	require.NoError(t, err, "second attempt should succeed with a fresh per-attempt timeout")
+	assert.Equal(t, int32(2), attempts.Load())
+}
+
+func TestMultiNotifier_ConcurrentAddAndSendRace(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	n, err := NewNotifier(Config{
+		WebhookURL: srv.URL,
+		Platform:   "slack",
+		Enabled:    true,
+	}, WithAllowPrivateIPs(true))
+	require.NoError(t, err)
+
+	multi := NewMultiNotifier(n)
+	res := newTestResult()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			multi.Add(n)
+			_ = multi.Len()
+		}()
+		go func() {
+			defer wg.Done()
+			_ = multi.Send(context.Background(), res)
+		}()
+	}
+	wg.Wait()
+	assert.Equal(t, 9, multi.Len())
+}
+
+func TestPolicyNotifier_DedupCooldownAndSeverityThreshold(t *testing.T) {
+	var sentCount atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sentCount.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	inner, err := NewNotifier(Config{
+		WebhookURL: srv.URL,
+		Platform:   "slack",
+		Enabled:    true,
+	}, WithAllowPrivateIPs(true))
+	require.NoError(t, err)
+
+	now := time.Now()
+	policy := NewPolicyNotifier(inner, PolicyConfig{
+		MinSeverity:   "warning",
+		DedupCooldown: 5 * time.Minute,
+	})
+	policy.nowFn = func() time.Time { return now }
+
+	// Info alert suppressed by MinSeverity=warning.
+	infoRes := newTestResult()
+	infoRes.Alert.Severity = "info"
+	infoRes.Alert.Fingerprint = "fp-info"
+	require.NoError(t, policy.Send(context.Background(), infoRes))
+	assert.Equal(t, int32(0), sentCount.Load())
+
+	// First critical alert goes through.
+	critRes := newTestResult()
+	critRes.Alert.Severity = "critical"
+	critRes.Alert.Fingerprint = "fp-crit"
+	require.NoError(t, policy.Send(context.Background(), critRes))
+	assert.Equal(t, int32(1), sentCount.Load())
+
+	// Duplicate within 5m cooldown is suppressed.
+	now = now.Add(2 * time.Minute)
+	require.NoError(t, policy.Send(context.Background(), critRes))
+	assert.Equal(t, int32(1), sentCount.Load())
+
+	// After cooldown expires, alert sends again.
+	now = now.Add(4 * time.Minute)
+	require.NoError(t, policy.Send(context.Background(), critRes))
+	assert.Equal(t, int32(2), sentCount.Load())
+}

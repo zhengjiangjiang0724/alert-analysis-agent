@@ -5,20 +5,32 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/components/tool/utils"
 )
 
-// PrometheusConfig holds connection parameters injected into the Prometheus tool.
+// DefaultMaxPrometheusResponseBytes caps Prometheus HTTP responses to prevent
+// unbounded memory growth and LLM context window overflow.
+const DefaultMaxPrometheusResponseBytes = 256 << 10 // 256 KiB
+
+// PrometheusConfig holds connection and optional authentication parameters
+// injected into the Prometheus tool.
 type PrometheusConfig struct {
-	Address string
-	Timeout time.Duration
+	Address           string
+	Timeout           time.Duration
+	BearerToken       string
+	BasicAuthUser     string
+	BasicAuthPassword string
+	Headers           map[string]string
+	MaxResponseBytes  int64
 }
 
 // prometheusQueryInput defines the input parameters for Prometheus queries.
@@ -44,7 +56,7 @@ func NewPrometheusQueryTool() (tool.BaseTool, error) {
 }
 
 // NewPrometheusQueryToolWithConfig creates a Prometheus query tool configured via
-// explicit dependency injection.
+// explicit dependency injection with a reused pooled *http.Client and response cap.
 func NewPrometheusQueryToolWithConfig(cfg PrometheusConfig) (tool.BaseTool, error) {
 	promURL := strings.TrimRight(strings.TrimSpace(cfg.Address), "/")
 	if promURL == "" {
@@ -59,20 +71,56 @@ func NewPrometheusQueryToolWithConfig(cfg PrometheusConfig) (tool.BaseTool, erro
 		timeout = 30 * time.Second
 	}
 
+	maxBytes := cfg.MaxResponseBytes
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxPrometheusResponseBytes
+	}
+
+	transport := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   10 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   20,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+
 	client := &http.Client{
-		Timeout: timeout,
+		Timeout:   timeout,
+		Transport: transport,
+	}
+
+	// Defensive copy of custom headers.
+	headers := make(map[string]string, len(cfg.Headers))
+	for k, v := range cfg.Headers {
+		headers[k] = v
+	}
+
+	execCfg := PrometheusConfig{
+		Address:           promURL,
+		Timeout:           timeout,
+		BearerToken:       cfg.BearerToken,
+		BasicAuthUser:     cfg.BasicAuthUser,
+		BasicAuthPassword: cfg.BasicAuthPassword,
+		Headers:           headers,
+		MaxResponseBytes:  maxBytes,
 	}
 
 	return utils.InferTool(
 		"prometheus_query",
 		"Execute a PromQL instant query against Prometheus and return the results as JSON. Use this to fetch metrics data for alert analysis.",
 		func(ctx context.Context, input *prometheusQueryInput) (string, error) {
-			return executePrometheusQuery(ctx, client, promURL, input)
+			return executePrometheusQuery(ctx, client, execCfg, input)
 		},
 	)
 }
 
-func executePrometheusQuery(ctx context.Context, client *http.Client, promURL string, input *prometheusQueryInput) (string, error) {
+func executePrometheusQuery(ctx context.Context, client *http.Client, cfg PrometheusConfig, input *prometheusQueryInput) (string, error) {
 	if input == nil || input.Query == "" {
 		return "", fmt.Errorf("query parameter is required")
 	}
@@ -83,10 +131,19 @@ func executePrometheusQuery(ctx context.Context, client *http.Client, promURL st
 		params.Set("time", input.Time)
 	}
 
-	reqURL := fmt.Sprintf("%s/api/v1/query?%s", promURL, params.Encode())
+	reqURL := fmt.Sprintf("%s/api/v1/query?%s", cfg.Address, params.Encode())
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
 		return "", fmt.Errorf("failed to create request: %w", err)
+	}
+
+	for k, v := range cfg.Headers {
+		req.Header.Set(k, v)
+	}
+	if cfg.BearerToken != "" {
+		req.Header.Set("Authorization", "Bearer "+cfg.BearerToken)
+	} else if cfg.BasicAuthUser != "" {
+		req.SetBasicAuth(cfg.BasicAuthUser, cfg.BasicAuthPassword)
 	}
 
 	resp, err := client.Do(req)
@@ -95,13 +152,35 @@ func executePrometheusQuery(ctx context.Context, client *http.Client, promURL st
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	maxBytes := cfg.MaxResponseBytes
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxPrometheusResponseBytes
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil {
 		return "", fmt.Errorf("failed to read response body: %w", err)
 	}
 
+	truncated := int64(len(body)) > maxBytes
+	if truncated {
+		body = truncateBytesUTF8Safe(body, int(maxBytes))
+	}
+
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("prometheus returned status %d: %s", resp.StatusCode, string(body))
+		errText := string(body)
+		if truncated {
+			errText += fmt.Sprintf("\n...(truncated at %d bytes)", maxBytes)
+		}
+		return "", fmt.Errorf("prometheus returned status %d: %s", resp.StatusCode, errText)
+	}
+
+	if truncated {
+		return fmt.Sprintf(
+			"%s\n...(truncated: prometheus response exceeded %d bytes limit; narrow your PromQL query with stricter label selectors or aggregation)",
+			string(body),
+			maxBytes,
+		), nil
 	}
 
 	var promResp prometheusResponse
@@ -119,4 +198,20 @@ func executePrometheusQuery(ctx context.Context, client *http.Client, promURL st
 	}
 
 	return string(result), nil
+}
+
+// truncateBytesUTF8Safe slices b to at most maxBytes without splitting a
+// multi-byte UTF-8 rune at the cut boundary.
+func truncateBytesUTF8Safe(b []byte, maxBytes int) []byte {
+	if maxBytes <= 0 {
+		return nil
+	}
+	if len(b) <= maxBytes {
+		return b
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(b[cut]) {
+		cut--
+	}
+	return b[:cut]
 }

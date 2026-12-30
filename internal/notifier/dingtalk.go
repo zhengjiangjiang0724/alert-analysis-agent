@@ -3,28 +3,38 @@ package notifier
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
-	"github.com/sre/alert-analysis-agent/internal/model"
 	"go.uber.org/zap"
+
+	"github.com/sre/alert-analysis-agent/internal/metrics"
+	"github.com/sre/alert-analysis-agent/internal/model"
 )
 
 // DingTalkNotifier sends markdown messages to a DingTalk webhook.
 type DingTalkNotifier struct {
-	webhookURL string
-	timeout    time.Duration
-	logger     *zap.Logger
+	webhookURL  string
+	secret      string
+	timeout     time.Duration
+	baseBackoff time.Duration
+	client      *http.Client
+	logger      *zap.Logger
 }
 
 // dingTalkMessage is the top-level payload for a DingTalk webhook.
 type dingTalkMessage struct {
-	MsgType  string              `json:"msgtype"`
-	Markdown dingTalkMarkdown    `json:"markdown"`
+	MsgType  string           `json:"msgtype"`
+	Markdown dingTalkMarkdown `json:"markdown"`
 }
 
 // dingTalkMarkdown holds the markdown content for a DingTalk message.
@@ -33,24 +43,80 @@ type dingTalkMarkdown struct {
 	Text  string `json:"text"`
 }
 
+// dingTalkAPIResponse represents DingTalk's JSON response payload, which returns
+// HTTP 200 even when errcode != 0 (e.g. invalid signature or keyword mismatch).
+type dingTalkAPIResponse struct {
+	ErrCode int    `json:"errcode"`
+	ErrMsg  string `json:"errmsg"`
+}
+
+// signDingTalkURL appends DingTalk's HMAC-SHA256 timestamp and sign query
+// parameters to rawURL.
+func signDingTalkURL(rawURL, secret string, tsMillis int64) (string, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return "", fmt.Errorf("failed to parse dingtalk webhook URL: %w", err)
+	}
+
+	stringToSign := fmt.Sprintf("%d\n%s", tsMillis, secret)
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = mac.Write([]byte(stringToSign))
+	sign := base64.StdEncoding.EncodeToString(mac.Sum(nil))
+
+	q := u.Query()
+	q.Set("timestamp", strconv.FormatInt(tsMillis, 10))
+	q.Set("sign", sign)
+	u.RawQuery = q.Encode()
+	return u.String(), nil
+}
+
+func validateDingTalkResponse(_ int, body []byte) error {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	var resp dingTalkAPIResponse
+	if err := json.Unmarshal(trimmed, &resp); err != nil {
+		return fmt.Errorf("dingtalk returned invalid JSON response: %w", err)
+	}
+	if resp.ErrCode != 0 {
+		return fmt.Errorf("dingtalk API error (errcode=%d): %s", resp.ErrCode, resp.ErrMsg)
+	}
+	return nil
+}
+
 // Send delivers an analysis result as a markdown message to DingTalk.
 func (d *DingTalkNotifier) Send(ctx context.Context, result *model.AnalysisResult) error {
-	if result == nil {
-		return fmt.Errorf("analysis result is nil")
+	if result == nil || result.Alert == nil {
+		metrics.RecordNotification("dingtalk", "failed")
+		return fmt.Errorf("analysis result and alert must not be nil")
+	}
+
+	logger := d.logger
+	if logger == nil {
+		logger = zap.NewNop()
 	}
 
 	msg := d.buildMessage(result)
 
 	body, err := json.Marshal(msg)
 	if err != nil {
+		metrics.RecordNotification("dingtalk", "failed")
 		return fmt.Errorf("failed to marshal dingtalk message: %w", err)
 	}
 
-	httpCtx, cancel := context.WithTimeout(ctx, d.timeout)
-	defer cancel()
+	targetURL := d.webhookURL
+	if d.secret != "" {
+		targetURL, err = signDingTalkURL(d.webhookURL, d.secret, time.Now().UnixMilli())
+		if err != nil {
+			metrics.RecordNotification("dingtalk", "failed")
+			return err
+		}
+	}
 
-	req, err := http.NewRequestWithContext(httpCtx, http.MethodPost, d.webhookURL, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(body))
 	if err != nil {
+		metrics.RecordNotification("dingtalk", "failed")
 		return fmt.Errorf("failed to create dingtalk request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
@@ -58,18 +124,31 @@ func (d *DingTalkNotifier) Send(ctx context.Context, result *model.AnalysisResul
 		return io.NopCloser(bytes.NewReader(body)), nil
 	}
 
-	d.logger.Info("sending dingtalk notification",
+	logger.Info("sending dingtalk notification",
 		zap.String("alert", result.Alert.AlertName),
 		zap.String("severity", result.Alert.Severity),
 	)
 
-	client := &http.Client{Timeout: d.timeout}
-	return sendWithRetry(ctx, client, req, d.logger)
+	timeout := d.timeout
+	if timeout <= 0 {
+		timeout = DefaultTimeout
+	}
+
+	err = sendWithRetryValidated(ctx, d.client, req, timeout, d.baseBackoff, logger, validateDingTalkResponse)
+	if err != nil {
+		metrics.RecordNotification("dingtalk", "failed")
+		return err
+	}
+	metrics.RecordNotification("dingtalk", "sent")
+	return nil
 }
 
 // buildMessage constructs the DingTalk markdown message from an analysis result.
 func (d *DingTalkNotifier) buildMessage(result *model.AnalysisResult) dingTalkMessage {
 	alert := result.Alert
+	if alert == nil {
+		alert = &model.Alert{}
+	}
 
 	var b strings.Builder
 

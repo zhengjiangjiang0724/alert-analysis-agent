@@ -23,7 +23,9 @@ import (
 	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
 
+	"github.com/sre/alert-analysis-agent/internal/agent"
 	"github.com/sre/alert-analysis-agent/internal/aggregator"
+	"github.com/sre/alert-analysis-agent/internal/metrics"
 	"github.com/sre/alert-analysis-agent/internal/model"
 	"github.com/sre/alert-analysis-agent/internal/session"
 )
@@ -80,33 +82,49 @@ type Config struct {
 	Port string
 	// WebhookPath is the Alertmanager webhook path (default "/webhook/alertmanager").
 	WebhookPath string
+	// ReadHeaderTimeout caps time spent reading request headers (mitigates Slowloris).
+	ReadHeaderTimeout time.Duration
 	// ReadTimeout is the maximum duration for reading the entire request.
 	ReadTimeout time.Duration
 	// WriteTimeout is the maximum duration before timing out writes of the response.
 	WriteTimeout time.Duration
+	// IdleTimeout is the maximum time to wait for the next request on keep-alive connections.
+	IdleTimeout time.Duration
 	// ShutdownTimeout is the maximum time to wait for in-flight requests on shutdown.
 	ShutdownTimeout time.Duration
 	// MaxBodyBytes is the maximum allowed size of a request body in bytes.
 	MaxBodyBytes int64
 	// AnalysisTimeout is the per-request deadline passed to the Analyzer.
 	AnalysisTimeout time.Duration
+	// BatchTimeout caps batch / V2 webhook analysis execution duration (default 5m).
+	BatchTimeout time.Duration
 	// Auth configures /api/* Bearer / X-API-Key authentication.
 	Auth AuthConfig
 	// WebhookAuth configures /webhook/alertmanager HMAC-SHA256 / Bearer verification.
 	WebhookAuth WebhookAuthConfig
 }
 
+const (
+	defaultReadHeaderTimeout = 10 * time.Second
+	defaultIdleTimeout       = 120 * time.Second
+	defaultMaxBatchTimeout   = 5 * time.Minute
+	writeTimeoutSafetyMargin = 15 * time.Second
+)
+
 // DefaultConfig returns a Config populated with sensible production defaults.
 func DefaultConfig() Config {
 	return Config{
-		Addr:            ":8080",
-		Port:            "8080",
-		WebhookPath:     "/webhook/alertmanager",
-		ReadTimeout:     15 * time.Second,
-		WriteTimeout:    60 * time.Second,
-		ShutdownTimeout: 30 * time.Second,
-		MaxBodyBytes:    5 * 1024 * 1024, // 5 MiB
-		AnalysisTimeout: 45 * time.Second,
+		Addr:              ":8080",
+		Port:              "8080",
+		WebhookPath:       "/webhook/alertmanager",
+		ReadHeaderTimeout: defaultReadHeaderTimeout,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      defaultMaxBatchTimeout + writeTimeoutSafetyMargin,
+		IdleTimeout:       defaultIdleTimeout,
+		ShutdownTimeout:   30 * time.Second,
+		MaxBodyBytes:      5 * 1024 * 1024, // 5 MiB
+		AnalysisTimeout:   45 * time.Second,
+		BatchTimeout:      defaultMaxBatchTimeout,
 	}
 }
 
@@ -142,11 +160,14 @@ func NewV2(analyzer Analyzer, v2Analyzer V2Analyzer, sessionStore session.Store,
 	if cfg.WebhookPath == "" {
 		cfg.WebhookPath = defaults.WebhookPath
 	}
+	if cfg.ReadHeaderTimeout <= 0 {
+		cfg.ReadHeaderTimeout = defaults.ReadHeaderTimeout
+	}
 	if cfg.ReadTimeout <= 0 {
 		cfg.ReadTimeout = defaults.ReadTimeout
 	}
-	if cfg.WriteTimeout <= 0 {
-		cfg.WriteTimeout = defaults.WriteTimeout
+	if cfg.IdleTimeout <= 0 {
+		cfg.IdleTimeout = defaults.IdleTimeout
 	}
 	if cfg.ShutdownTimeout <= 0 {
 		cfg.ShutdownTimeout = defaults.ShutdownTimeout
@@ -156,6 +177,19 @@ func NewV2(analyzer Analyzer, v2Analyzer V2Analyzer, sessionStore session.Store,
 	}
 	if cfg.AnalysisTimeout <= 0 {
 		cfg.AnalysisTimeout = defaults.AnalysisTimeout
+	}
+	if cfg.BatchTimeout <= 0 {
+		cfg.BatchTimeout = defaults.BatchTimeout
+	}
+	// Align WriteTimeout so long-running V2 batch/webhook analyses are not prematurely killed.
+	minWriteTimeout := cfg.AnalysisTimeout + writeTimeoutSafetyMargin
+	if v2Analyzer != nil {
+		if batchWrite := cfg.BatchTimeout + writeTimeoutSafetyMargin; batchWrite > minWriteTimeout {
+			minWriteTimeout = batchWrite
+		}
+	}
+	if cfg.WriteTimeout < minWriteTimeout {
+		cfg.WriteTimeout = minWriteTimeout
 	}
 
 	if logger == nil {
@@ -198,9 +232,10 @@ func NewV2(analyzer Analyzer, v2Analyzer V2Analyzer, sessionStore session.Store,
 		s.bodySizeLimitMiddleware(),
 	)
 
-	// Unauthenticated liveness and metrics endpoints.
+	// Unauthenticated liveness and Prometheus scrape endpoints.
+	// Note: In production, restrict /metrics at the network/ingress layer.
 	engine.GET("/health", s.handleHealth)
-	engine.GET("/metrics", s.handleMetrics)
+	engine.GET("/metrics", gin.WrapH(metrics.Handler()))
 
 	// Webhook endpoint with dedicated verification middleware.
 	engine.POST(cfg.WebhookPath, s.webhookAuthMiddleware(), s.handleAlertmanagerWebhook)
@@ -236,10 +271,12 @@ func (s *Server) Run() error {
 	}
 
 	s.httpSrv = &http.Server{
-		Addr:         addr,
-		Handler:      s.engine,
-		ReadTimeout:  s.config.ReadTimeout,
-		WriteTimeout: s.config.WriteTimeout,
+		Addr:              addr,
+		Handler:           s.engine,
+		ReadHeaderTimeout: s.config.ReadHeaderTimeout,
+		ReadTimeout:       s.config.ReadTimeout,
+		WriteTimeout:      s.config.WriteTimeout,
+		IdleTimeout:       s.config.IdleTimeout,
 	}
 
 	s.logger.Info("starting HTTP server", zap.String("addr", s.httpSrv.Addr))
@@ -266,10 +303,14 @@ func (s *Server) Shutdown(ctx context.Context) error {
 // ---------------------------------------------------------------------------
 
 // handleAlertmanagerWebhook processes an Alertmanager webhook POST.
-// The payload may contain multiple alerts; each is analysed independently.
+// In V2 mode it routes through the full V2 pipeline (aggregator + RAG + notifier);
+// in V1 mode each alert is analyzed independently.
 func (s *Server) handleAlertmanagerWebhook(c *gin.Context) {
 	body, err := io.ReadAll(c.Request.Body)
 	if err != nil {
+		if respondIfTooLarge(c, err) {
+			return
+		}
 		s.logger.Warn("failed to read request body",
 			zap.Error(err),
 			zap.String("request_id", requestID(c)),
@@ -310,10 +351,55 @@ func (s *Server) handleAlertmanagerWebhook(c *gin.Context) {
 	s.logger.Info("received alertmanager webhook",
 		zap.Int("alert_count", len(alerts)),
 		zap.String("group_key", payload.GroupKey),
+		zap.Bool("v2_pipeline", s.v2Analyzer != nil),
 		zap.String("request_id", requestID(c)),
 	)
 
-	// Analyse each alert with a shared deadline.
+	if len(alerts) == 0 {
+		c.JSON(http.StatusOK, gin.H{
+			"results":    []*model.AnalysisResult{},
+			"errors":     []string(nil),
+			"total":      0,
+			"analyzed":   0,
+			"request_id": requestID(c),
+		})
+		return
+	}
+
+	// V2 mode: route webhook alerts through aggregator + RAG + notifier batch pipeline.
+	if s.v2Analyzer != nil {
+		timeout := s.batchDeadline(len(alerts))
+		ctx, cancel := context.WithTimeout(c.Request.Context(), timeout)
+		defer cancel()
+
+		results, groups, err := s.v2Analyzer.AnalyzeBatch(ctx, alerts)
+		var analysisErrors []string
+		if err != nil {
+			s.logger.Error("V2 webhook batch analysis encountered errors",
+				zap.Error(err),
+				zap.Int("analyzed", len(results)),
+				zap.String("request_id", requestID(c)),
+			)
+			analysisErrors = append(analysisErrors, "one or more alert analyses failed")
+		}
+
+		status := http.StatusOK
+		if len(results) == 0 && len(analysisErrors) > 0 {
+			status = http.StatusInternalServerError
+		}
+
+		c.JSON(status, gin.H{
+			"results":    results,
+			"groups":     buildGroupSummaries(groups),
+			"errors":     analysisErrors,
+			"total":      len(alerts),
+			"analyzed":   len(results),
+			"request_id": requestID(c),
+		})
+		return
+	}
+
+	// V1 fallback: analyze each alert independently.
 	ctx, cancel := context.WithTimeout(c.Request.Context(), s.config.AnalysisTimeout)
 	defer cancel()
 
@@ -354,6 +440,9 @@ func (s *Server) handleAlertmanagerWebhook(c *gin.Context) {
 func (s *Server) handleAnalyze(c *gin.Context) {
 	var alert model.Alert
 	if err := c.ShouldBindJSON(&alert); err != nil {
+		if respondIfTooLarge(c, err) {
+			return
+		}
 		s.logger.Warn("invalid alert JSON",
 			zap.Error(err),
 			zap.String("request_id", requestID(c)),
@@ -401,14 +490,6 @@ func (s *Server) handleHealth(c *gin.Context) {
 	})
 }
 
-// handleMetrics is a placeholder for Prometheus metrics exposition.
-// Replace with promhttp.Handler() once the prometheus client is wired in.
-func (s *Server) handleMetrics(c *gin.Context) {
-	c.JSON(http.StatusOK, gin.H{
-		"message": "metrics endpoint placeholder – integrate promhttp.Handler() for production use",
-	})
-}
-
 // ---------------------------------------------------------------------------
 // V2 Handlers
 // ---------------------------------------------------------------------------
@@ -426,6 +507,9 @@ func (s *Server) handleAnalyzeV2(c *gin.Context) {
 
 	var alert model.Alert
 	if err := c.ShouldBindJSON(&alert); err != nil {
+		if respondIfTooLarge(c, err) {
+			return
+		}
 		s.logger.Warn("invalid alert JSON in V2 analyze",
 			zap.Error(err),
 			zap.String("request_id", requestID(c)),
@@ -468,8 +552,8 @@ func (s *Server) handleAnalyzeV2(c *gin.Context) {
 		return
 	}
 
-	// Optionally send notification for high-severity results.
-	if err := s.v2Analyzer.Notify(ctx, result); err != nil {
+	// Send notification when configured; skip warning when notifier is simply disabled.
+	if err := s.v2Analyzer.Notify(ctx, result); err != nil && !errors.Is(err, agent.ErrNotifierNotEnabled) {
 		s.logger.Warn("V2 notification failed (non-fatal)",
 			zap.String("alert", alert.AlertName),
 			zap.Error(err),
@@ -493,6 +577,9 @@ func (s *Server) handleAnalyzeBatch(c *gin.Context) {
 
 	var alerts []model.Alert
 	if err := c.ShouldBindJSON(&alerts); err != nil {
+		if respondIfTooLarge(c, err) {
+			return
+		}
 		s.logger.Warn("invalid batch alert JSON",
 			zap.Error(err),
 			zap.String("request_id", requestID(c)),
@@ -523,11 +610,7 @@ func (s *Server) handleAnalyzeBatch(c *gin.Context) {
 		}
 	}
 
-	// Use a longer timeout proportional to batch size.
-	timeout := s.config.AnalysisTimeout * time.Duration(len(alerts))
-	if timeout > 5*time.Minute {
-		timeout = 5 * time.Minute
-	}
+	timeout := s.batchDeadline(len(alerts))
 	ctx, cancel := context.WithTimeout(c.Request.Context(), timeout)
 	defer cancel()
 
@@ -537,7 +620,7 @@ func (s *Server) handleAnalyzeBatch(c *gin.Context) {
 	)
 
 	results, groups, err := s.v2Analyzer.AnalyzeBatch(ctx, alerts)
-	if err != nil {
+	if err != nil && len(results) == 0 {
 		s.logger.Error("V2 batch analysis failed",
 			zap.Error(err),
 			zap.String("request_id", requestID(c)),
@@ -549,35 +632,23 @@ func (s *Server) handleAnalyzeBatch(c *gin.Context) {
 		return
 	}
 
-	// Build group summaries for the response.
-	type groupSummary struct {
-		GroupID   string `json:"group_id"`
-		Pattern   string `json:"pattern"`
-		Severity  string `json:"severity"`
-		Count     int    `json:"count"`
-		StartTime string `json:"start_time"`
-		EndTime   string `json:"end_time"`
-	}
-
-	summaries := make([]groupSummary, 0, len(groups))
-	for _, g := range groups {
-		summaries = append(summaries, groupSummary{
-			GroupID:   g.GroupID,
-			Pattern:   g.Pattern,
-			Severity:  g.Severity,
-			Count:     g.Count,
-			StartTime: g.StartTime.Format(time.RFC3339),
-			EndTime:   g.EndTime.Format(time.RFC3339),
-		})
-	}
-
-	c.JSON(http.StatusOK, gin.H{
+	respBody := gin.H{
 		"results":    results,
-		"groups":     summaries,
+		"groups":     buildGroupSummaries(groups),
 		"total":      len(alerts),
 		"analyzed":   len(results),
 		"request_id": requestID(c),
-	})
+	}
+	if err != nil {
+		s.logger.Warn("V2 batch analysis partially failed",
+			zap.Error(err),
+			zap.Int("analyzed", len(results)),
+			zap.String("request_id", requestID(c)),
+		)
+		respBody["errors"] = []string{"one or more alert group analyses failed"}
+	}
+
+	c.JSON(http.StatusOK, respBody)
 }
 
 // chatRequest is the expected JSON body for POST /api/chat and POST /api/chat/:session_id.
@@ -616,6 +687,9 @@ func (s *Server) handleChat(c *gin.Context) {
 
 	var req chatRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
+		if respondIfTooLarge(c, err) {
+			return
+		}
 		s.logger.Warn("invalid chat request JSON",
 			zap.Error(err),
 			zap.String("request_id", requestID(c)),
@@ -801,6 +875,10 @@ func (s *Server) webhookAuthMiddleware() gin.HandlerFunc {
 		if sigHeader := strings.TrimSpace(c.GetHeader("X-Signature-256")); sigHeader != "" {
 			body, err := io.ReadAll(c.Request.Body)
 			if err != nil {
+				if respondIfTooLarge(c, err) {
+					c.Abort()
+					return
+				}
 				s.logger.Warn("failed to read webhook body for signature verification",
 					zap.Error(err),
 					zap.String("request_id", requestID(c)),
@@ -903,6 +981,8 @@ func (s *Server) zapLoggerMiddleware() gin.HandlerFunc {
 		latency := time.Since(start)
 		status := c.Writer.Status()
 
+		metrics.RecordHTTPRequest(c.Request.Method, c.FullPath(), status, latency)
+
 		fields := []zap.Field{
 			zap.Int("status", status),
 			zap.String("method", c.Request.Method),
@@ -960,6 +1040,59 @@ func (s *Server) recoveryMiddleware() gin.HandlerFunc {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+type groupSummary struct {
+	GroupID   string `json:"group_id"`
+	Pattern   string `json:"pattern"`
+	Severity  string `json:"severity"`
+	Count     int    `json:"count"`
+	StartTime string `json:"start_time"`
+	EndTime   string `json:"end_time"`
+}
+
+func buildGroupSummaries(groups []aggregator.AlertGroup) []groupSummary {
+	summaries := make([]groupSummary, 0, len(groups))
+	for _, g := range groups {
+		summaries = append(summaries, groupSummary{
+			GroupID:   g.GroupID,
+			Pattern:   g.Pattern,
+			Severity:  g.Severity,
+			Count:     g.Count,
+			StartTime: g.StartTime.Format(time.RFC3339),
+			EndTime:   g.EndTime.Format(time.RFC3339),
+		})
+	}
+	return summaries
+}
+
+func (s *Server) batchDeadline(alertCount int) time.Duration {
+	if alertCount < 1 {
+		alertCount = 1
+	}
+	timeout := s.config.AnalysisTimeout * time.Duration(alertCount)
+	maxBatch := s.config.BatchTimeout
+	if maxBatch <= 0 {
+		maxBatch = defaultMaxBatchTimeout
+	}
+	if timeout > maxBatch {
+		timeout = maxBatch
+	}
+	return timeout
+}
+
+// respondIfTooLarge returns HTTP 413 Request Entity Too Large when err was
+// triggered by http.MaxBytesReader.
+func respondIfTooLarge(c *gin.Context, err error) bool {
+	var maxBytesErr *http.MaxBytesError
+	if !errors.As(err, &maxBytesErr) {
+		return false
+	}
+	c.JSON(http.StatusRequestEntityTooLarge, gin.H{
+		"error":      "request body too large",
+		"request_id": requestID(c),
+	})
+	return true
+}
 
 // generateRequestID produces a random 16-byte hex-encoded request identifier
 // using crypto/rand. It never returns an empty string; on the astronomically

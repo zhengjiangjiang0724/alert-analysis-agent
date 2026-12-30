@@ -24,6 +24,7 @@ type Metrics struct {
 	lastInputCount  int
 	lastOutputCount int
 	lastPatterns    map[string]int
+	lastSeverities  map[string]int
 }
 
 // NewMetrics creates a new Metrics instance.
@@ -42,6 +43,7 @@ func (m *Metrics) Record(inputAlertCount int, groups []AlertGroup) {
 	m.lastInputCount = inputAlertCount
 	m.lastOutputCount = len(groups)
 	m.lastPatterns = make(map[string]int)
+	m.lastSeverities = make(map[string]int)
 
 	m.totalInputAlerts.Add(int64(inputAlertCount))
 	m.totalOutputGroups.Add(int64(len(groups)))
@@ -55,6 +57,7 @@ func (m *Metrics) Record(inputAlertCount int, groups []AlertGroup) {
 		m.patternCounts[g.Pattern].Add(1)
 
 		// Severity distribution.
+		m.lastSeverities[g.Severity]++
 		if _, ok := m.severityCounts[g.Severity]; !ok {
 			m.severityCounts[g.Severity] = &atomic.Int64{}
 		}
@@ -134,11 +137,9 @@ func (m *Metrics) SeverityDistribution() map[string]int {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
-	// Rebuild from lastPatterns and groups – we store severity separately.
-	// For now return cumulative as a convenience.
-	out := make(map[string]int, len(m.severityCounts))
-	for k, v := range m.severityCounts {
-		out[k] = int(v.Load())
+	out := make(map[string]int, len(m.lastSeverities))
+	for k, v := range m.lastSeverities {
+		out[k] = v
 	}
 	return out
 }
@@ -155,4 +156,5 @@ func (m *Metrics) Reset() {
 	m.lastInputCount = 0
 	m.lastOutputCount = 0
 	m.lastPatterns = nil
+	m.lastSeverities = nil
 }

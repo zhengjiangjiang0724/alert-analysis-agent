@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,9 +12,14 @@ import (
 	"github.com/cloudwego/eino/components/tool/utils"
 )
 
-// RunbookConfig holds directory settings injected into the runbook lookup tool.
+// DefaultMaxRunbookBytes caps runbook file reads to prevent excessive memory
+// usage or LLM context overflow.
+const DefaultMaxRunbookBytes = 128 << 10 // 128 KiB
+
+// RunbookConfig holds directory and safety cap settings injected into the runbook lookup tool.
 type RunbookConfig struct {
-	Dir string
+	Dir          string
+	MaxFileBytes int64
 }
 
 // runbookLookupInput defines the input parameters for runbook lookup.
@@ -37,27 +43,35 @@ func NewRunbookLookupToolWithConfig(cfg RunbookConfig) (tool.BaseTool, error) {
 		runbookDir = "./runbooks"
 	}
 
+	maxBytes := cfg.MaxFileBytes
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxRunbookBytes
+	}
+
 	return utils.InferTool(
 		"runbook_lookup",
 		"Search for an operational runbook matching a given alert name. Returns the runbook content with remediation steps.",
 		func(ctx context.Context, input *runbookLookupInput) (string, error) {
-			return executeRunbookLookup(ctx, runbookDir, input)
+			return executeRunbookLookup(ctx, runbookDir, maxBytes, input)
 		},
 	)
 }
 
-func executeRunbookLookup(_ context.Context, runbookDir string, input *runbookLookupInput) (string, error) {
+func executeRunbookLookup(ctx context.Context, runbookDir string, maxBytes int64, input *runbookLookupInput) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if input == nil || input.AlertName == "" {
 		return "", fmt.Errorf("alert_name parameter is required")
 	}
 
-	// Verify the runbook directory exists
+	// Verify the runbook directory exists.
 	info, err := os.Stat(runbookDir)
 	if err != nil || !info.IsDir() {
 		return "", fmt.Errorf("runbook directory not found: %s", runbookDir)
 	}
 
-	// Search for matching markdown files
+	// Search for matching markdown files.
 	alertLower := strings.ToLower(input.AlertName)
 	var matches []string
 
@@ -76,7 +90,7 @@ func executeRunbookLookup(_ context.Context, runbookDir string, input *runbookLo
 			continue
 		}
 
-		// Match by filename: check if alert name appears in the filename
+		// Match by filename: check if alert name appears in the filename.
 		nameLower := strings.ToLower(strings.TrimSuffix(name, filepath.Ext(name)))
 		nameLower = strings.ReplaceAll(nameLower, "-", "")
 		nameLower = strings.ReplaceAll(nameLower, "_", "")
@@ -90,20 +104,23 @@ func executeRunbookLookup(_ context.Context, runbookDir string, input *runbookLo
 		}
 	}
 
-	// If no exact filename match, search file contents
+	// If no exact filename match, search file contents within maxBytes cap.
 	if len(matches) == 0 {
 		for _, entry := range entries {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
 			if entry.IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name()), ".md") {
 				continue
 			}
 
 			filePath := filepath.Join(runbookDir, entry.Name())
-			content, err := os.ReadFile(filePath)
+			content, _, err := readFileUTF8Bounded(filePath, maxBytes)
 			if err != nil {
 				continue
 			}
 
-			if strings.Contains(strings.ToLower(string(content)), alertLower) {
+			if strings.Contains(strings.ToLower(content), alertLower) {
 				matches = append(matches, filePath)
 			}
 		}
@@ -114,15 +131,19 @@ func executeRunbookLookup(_ context.Context, runbookDir string, input *runbookLo
 			input.AlertName, runbookDir, listAvailableRunbooks(runbookDir)), nil
 	}
 
-	// Return the first matching runbook content
-	content, err := os.ReadFile(matches[0])
+	// Return the first matching runbook content safely capped on a UTF-8 boundary.
+	content, truncated, err := readFileUTF8Bounded(matches[0], maxBytes)
 	if err != nil {
 		return "", fmt.Errorf("failed to read runbook file %s: %w", matches[0], err)
 	}
 
-	result := fmt.Sprintf("# Runbook: %s\n\n%s", filepath.Base(matches[0]), string(content))
+	if truncated {
+		content += fmt.Sprintf("\n\n...(truncated: runbook exceeded %d bytes limit)", maxBytes)
+	}
 
-	// If multiple matches, note them
+	result := fmt.Sprintf("# Runbook: %s\n\n%s", filepath.Base(matches[0]), content)
+
+	// If multiple matches, note them.
 	if len(matches) > 1 {
 		otherNames := make([]string, 0, len(matches)-1)
 		for _, m := range matches[1:] {
@@ -133,6 +154,31 @@ func executeRunbookLookup(_ context.Context, runbookDir string, input *runbookLo
 	}
 
 	return result, nil
+}
+
+// readFileUTF8Bounded reads at most maxBytes from path and ensures the
+// resulting string never cuts in the middle of a multi-byte UTF-8 rune.
+func readFileUTF8Bounded(path string, maxBytes int64) (string, bool, error) {
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxRunbookBytes
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", false, err
+	}
+	defer f.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return "", false, err
+	}
+
+	truncated := int64(len(raw)) > maxBytes
+	if truncated {
+		raw = truncateBytesUTF8Safe(raw, int(maxBytes))
+	}
+
+	return string(raw), truncated, nil
 }
 
 // listAvailableRunbooks returns a comma-separated list of available runbook filenames.

@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
+	"unicode/utf8"
 )
 
 // ---------------------------------------------------------------------------
@@ -20,11 +23,11 @@ func setupTestDir(t *testing.T) string {
 
 	// Historical alert JSON
 	alert := map[string]interface{}{
-		"alertname":  "HighCPUUsage",
-		"severity":   "critical",
-		"timestamp":  "2025-01-15T10:30:00Z",
-		"namespace":  "production",
-		"pod":        "api-server-7d8f9c",
+		"alertname": "HighCPUUsage",
+		"severity":  "critical",
+		"timestamp": "2025-01-15T10:30:00Z",
+		"namespace": "production",
+		"pod":       "api-server-7d8f9c",
 		"resolution": map[string]interface{}{
 			"resolution_time": "45m",
 			"root_cause":      "memory leak in request handler causing CPU spikes",
@@ -38,11 +41,11 @@ func setupTestDir(t *testing.T) string {
 
 	// Another alert JSON
 	alert2 := map[string]interface{}{
-		"alertname": "PodCrashLooping",
-		"severity":  "warning",
-		"timestamp": "2025-02-20T14:00:00Z",
-		"namespace": "staging",
-		"pod":       "worker-5b6c7d",
+		"alertname":  "PodCrashLooping",
+		"severity":   "warning",
+		"timestamp":  "2025-02-20T14:00:00Z",
+		"namespace":  "staging",
+		"pod":        "worker-5b6c7d",
 		"root_cause": "OOM killed due to insufficient memory limits",
 	}
 	alertData2, _ := json.MarshalIndent(alert2, "", "  ")
@@ -230,9 +233,9 @@ func TestFileRetriever_AddDir(t *testing.T) {
 
 	// Write a different alert to dir2.
 	alert := map[string]interface{}{
-		"alertname": "DiskSpaceLow",
-		"severity":  "warning",
-		"timestamp": "2025-04-01T12:00:00Z",
+		"alertname":  "DiskSpaceLow",
+		"severity":   "warning",
+		"timestamp":  "2025-04-01T12:00:00Z",
 		"root_cause": "log rotation not configured",
 	}
 	data, _ := json.MarshalIndent(alert, "", "  ")
@@ -368,5 +371,130 @@ func TestNewRetrieverTool_NilRetriever(t *testing.T) {
 	_, err := NewRetrieverTool(nil)
 	if err == nil {
 		t.Fatal("expected error for nil retriever")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Slice 2: Chinese retrieval, Markdown chunking, UTF-8 truncation, ctx, cache
+// ---------------------------------------------------------------------------
+
+func TestFileRetriever_ChineseQueryRecallsCase2024001(t *testing.T) {
+	casesDir := filepath.Join("..", "..", "incident-cases")
+	r, err := NewFileRetriever(casesDir, nil)
+	if err != nil {
+		t.Fatalf("NewFileRetriever(%q) error = %v", casesDir, err)
+	}
+
+	docs, err := r.Retrieve(context.Background(), "内存泄漏 频繁 GC", 5)
+	if err != nil {
+		t.Fatalf("Retrieve() error = %v", err)
+	}
+	if len(docs) == 0 {
+		t.Fatal("expected Chinese query to recall CASE-2024-001, got 0 results")
+	}
+
+	if !strings.Contains(docs[0].ID, "CASE-2024-001") && docs[0].Metadata["id"] != "CASE-2024-001" {
+		t.Fatalf("expected top result to be CASE-2024-001, got ID=%q meta=%v", docs[0].ID, docs[0].Metadata)
+	}
+}
+
+func TestFileRetriever_MarkdownH2ChunkingRetrievesRemediationIndependently(t *testing.T) {
+	casesDir := filepath.Join("..", "..", "incident-cases")
+	r, err := NewFileRetriever(casesDir, nil)
+	if err != nil {
+		t.Fatalf("NewFileRetriever() error = %v", err)
+	}
+
+	docs, err := r.Retrieve(context.Background(), "MaxIdleConnsPerHost rollback", 3)
+	if err != nil {
+		t.Fatalf("Retrieve() error = %v", err)
+	}
+	if len(docs) == 0 {
+		t.Fatal("expected remediation section match, got 0 results")
+	}
+
+	if docs[0].Metadata["section"] != "Resolution Steps" {
+		t.Errorf("expected top chunk section to be 'Resolution Steps', got %q (ID=%q)", docs[0].Metadata["section"], docs[0].ID)
+	}
+	if !strings.Contains(docs[0].Content, "MaxIdleConnsPerHost") {
+		t.Errorf("expected chunk content to contain MaxIdleConnsPerHost")
+	}
+}
+
+func TestRetrieverTool_UTF8SafeTruncation(t *testing.T) {
+	dir := t.TempDir()
+	// Create a Chinese incident document exceeding 800 runes (each Chinese char is 3 bytes).
+	longBody := strings.Repeat("内存泄漏导致GC频繁触发CPU飙升并引起服务超时。", 60) // 60 * 25 = 1500 runes
+	md := "---\nid: CASE-UTF8-TEST\nalertname: HighCPU\nseverity: critical\nroot_cause: 内存泄漏\n---\n\n## 详细分析\n\n" + longBody + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "case-utf8.md"), []byte(md), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	r, err := NewFileRetriever(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := retrieverToolHandler(context.Background(), r, &retrieverToolInput{
+		Query: "内存泄漏 服务超时",
+		TopK:  1,
+	})
+	if err != nil {
+		t.Fatalf("retrieverToolHandler() error = %v", err)
+	}
+	if !utf8.ValidString(out) {
+		t.Fatal("retrieverToolHandler() produced invalid UTF-8 string after truncation")
+	}
+	if !strings.Contains(out, "...(truncated)") {
+		t.Error("expected truncation marker for long Chinese document")
+	}
+}
+
+func TestFileRetriever_ContextCancellation(t *testing.T) {
+	dir := setupTestDir(t)
+	r, err := NewFileRetriever(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err = r.Retrieve(ctx, "HighCPUUsage", 5)
+	if err == nil {
+		t.Fatal("expected error when context is cancelled")
+	}
+}
+
+func TestFileRetriever_FailedRefreshPreservesPriorCache(t *testing.T) {
+	dir := setupTestDir(t)
+	r, err := NewFileRetriever(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.SetCacheTTL(10 * time.Millisecond)
+
+	// Populate valid cache.
+	docs1, err := r.Retrieve(context.Background(), "HighCPUUsage", 5)
+	if err != nil {
+		t.Fatalf("initial Retrieve() error = %v", err)
+	}
+	if len(docs1) == 0 {
+		t.Fatal("expected initial results")
+	}
+
+	// Expire cache and remove directory to simulate refresh I/O failure.
+	time.Sleep(25 * time.Millisecond)
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+
+	// Failed refresh must preserve prior non-empty cache instead of overwriting with empty list.
+	docs2, err := r.Retrieve(context.Background(), "HighCPUUsage", 5)
+	if err != nil {
+		t.Fatalf("Retrieve() after failed refresh returned unexpected error: %v", err)
+	}
+	if len(docs2) != len(docs1) {
+		t.Fatalf("expected preserved cache of %d docs, got %d", len(docs1), len(docs2))
 	}
 }

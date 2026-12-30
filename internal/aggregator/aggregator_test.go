@@ -2,6 +2,8 @@ package aggregator
 
 import (
 	"context"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -24,14 +26,14 @@ func newTestAggregator(t *testing.T) *SlidingWindowAggregator {
 
 func makeAlert(name, namespace, pod, node, severity string, startsAt time.Time) model.Alert {
 	return model.Alert{
-		AlertName:  name,
-		Namespace:  namespace,
-		Pod:        pod,
-		Node:       node,
-		Severity:   severity,
-		Status:     "firing",
-		StartsAt:   startsAt,
-		EndsAt:     time.Time{},
+		AlertName:   name,
+		Namespace:   namespace,
+		Pod:         pod,
+		Node:        node,
+		Severity:    severity,
+		Status:      "firing",
+		StartsAt:    startsAt,
+		EndsAt:      time.Time{},
 		Fingerprint: name + "|" + namespace + "|" + pod + "|" + node + "|" + startsAt.Format(time.RFC3339),
 		Labels: map[string]string{
 			"alertname": name,
@@ -412,4 +414,197 @@ func TestAggregate_ContextCancelled(t *testing.T) {
 
 func TestSlidingWindowAggregator_ImplementsAggregator(t *testing.T) {
 	var _ Aggregator = (*SlidingWindowAggregator)(nil)
+}
+
+// ---------------------------------------------------------------------------
+// Slice 2: End-to-end topological patterns, non-K8s bucketing, determinism,
+// configurable escalation threshold, and cross-request sliding window
+// ---------------------------------------------------------------------------
+
+func TestAggregate_EndToEnd_SameNodePattern(t *testing.T) {
+	agg := newTestAggregator(t)
+	now := time.Now()
+
+	// Multiple pods on the same node firing the same alertname must roll up to same_node.
+	alerts := []model.Alert{
+		makeAlert("HighCPU", "default", "pod-1", "node-1", "warning", now),
+		makeAlert("HighCPU", "default", "pod-2", "node-1", "warning", now.Add(30*time.Second)),
+		makeAlert("HighCPU", "default", "pod-3", "node-1", "warning", now.Add(60*time.Second)),
+	}
+
+	groups, err := agg.Aggregate(context.Background(), alerts)
+	require.NoError(t, err)
+	require.Len(t, groups, 1)
+	assert.Equal(t, PatternSameNode, groups[0].Pattern)
+	assert.Equal(t, 3, groups[0].Count)
+	assert.Equal(t, "critical", groups[0].Severity)
+}
+
+func TestAggregate_EndToEnd_SameNamespacePattern(t *testing.T) {
+	agg := newTestAggregator(t)
+	now := time.Now()
+
+	// Multiple pods on different nodes in the same namespace firing the same alertname
+	// must roll up to same_namespace.
+	alerts := []model.Alert{
+		makeAlert("HighLatency", "payments", "pod-1", "node-1", "warning", now),
+		makeAlert("HighLatency", "payments", "pod-2", "node-2", "warning", now.Add(time.Minute)),
+	}
+
+	groups, err := agg.Aggregate(context.Background(), alerts)
+	require.NoError(t, err)
+	require.Len(t, groups, 1)
+	assert.Equal(t, PatternSameNamespace, groups[0].Pattern)
+	assert.Equal(t, 2, groups[0].Count)
+}
+
+func TestAggregate_NonK8sAlertsDoNotCollapseIntoEmptyKey(t *testing.T) {
+	agg := newTestAggregator(t)
+	now := time.Now()
+
+	alerts := []model.Alert{
+		{
+			AlertName:   "MySQLSlowQuery",
+			Severity:    "warning",
+			Status:      "firing",
+			StartsAt:    now,
+			Fingerprint: "nonk8s-mysql-1",
+			Labels:      map[string]string{"alertname": "MySQLSlowQuery", "service": "billing-db"},
+		},
+		{
+			AlertName:   "Nginx5xxSpike",
+			Severity:    "critical",
+			Status:      "firing",
+			StartsAt:    now.Add(10 * time.Second),
+			Fingerprint: "nonk8s-nginx-1",
+			Labels:      map[string]string{"alertname": "Nginx5xxSpike", "service": "edge-gateway"},
+		},
+		{
+			AlertName:   "MySQLSlowQuery",
+			Severity:    "warning",
+			Status:      "firing",
+			StartsAt:    now.Add(20 * time.Second),
+			Fingerprint: "nonk8s-mysql-2",
+			Labels:      map[string]string{"alertname": "MySQLSlowQuery", "service": "billing-db"},
+		},
+	}
+
+	groups, err := agg.Aggregate(context.Background(), alerts)
+	require.NoError(t, err)
+	require.Len(t, groups, 2, "distinct non-K8s alerts must not collapse into a single bucket")
+
+	counts := map[string]int{}
+	for _, g := range groups {
+		counts[g.Alerts[0].AlertName] = g.Count
+	}
+	assert.Equal(t, 2, counts["MySQLSlowQuery"])
+	assert.Equal(t, 1, counts["Nginx5xxSpike"])
+}
+
+func TestAggregate_DeterministicOrdering(t *testing.T) {
+	base := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+	makeInput := func() []model.Alert {
+		return []model.Alert{
+			makeAlert("AlertC", "ns-3", "pod-c", "node-3", "warning", base.Add(2*time.Minute)),
+			makeAlert("AlertA", "ns-1", "pod-a", "node-1", "warning", base),
+			makeAlert("AlertB", "ns-2", "pod-b", "node-2", "warning", base),
+		}
+	}
+
+	var expectedIDs []string
+	for run := 0; run < 15; run++ {
+		agg := newTestAggregator(t)
+		groups, err := agg.Aggregate(context.Background(), makeInput())
+		require.NoError(t, err)
+		require.Len(t, groups, 3)
+
+		ids := []string{groups[0].GroupID, groups[1].GroupID, groups[2].GroupID}
+		if run == 0 {
+			expectedIDs = ids
+		} else {
+			assert.Equal(t, expectedIDs, ids, "group order must be deterministic across runs")
+		}
+	}
+}
+
+func TestAggregate_ConfigurableEscalationThreshold(t *testing.T) {
+	now := time.Now()
+	alerts := []model.Alert{
+		makeAlert("HighCPU", "default", "pod-1", "node-1", "warning", now),
+		makeAlert("HighMemory", "default", "pod-1", "node-1", "warning", now.Add(time.Minute)),
+	}
+
+	// Threshold 2 escalates 2 warning alerts to critical.
+	aggLow := NewSlidingWindowAggregatorWithOptions(5*time.Minute, zap.NewNop(), WithEscalationThreshold(2))
+	gLow, err := aggLow.Aggregate(context.Background(), alerts)
+	require.NoError(t, err)
+	require.Len(t, gLow, 1)
+	assert.Equal(t, "critical", gLow[0].Severity)
+
+	// Threshold 5 keeps 3 warning alerts at warning.
+	alerts3 := append(alerts, makeAlert("DiskIO", "default", "pod-1", "node-1", "warning", now.Add(2*time.Minute)))
+	aggHigh := NewSlidingWindowAggregatorWithOptions(5*time.Minute, zap.NewNop(), WithEscalationThreshold(5))
+	gHigh, err := aggHigh.Aggregate(context.Background(), alerts3)
+	require.NoError(t, err)
+	require.Len(t, gHigh, 1)
+	assert.Equal(t, "warning", gHigh[0].Severity)
+}
+
+func TestAggregate_CrossRequestSlidingWindowDedupAndCorrelation(t *testing.T) {
+	currentTime := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	agg := NewSlidingWindowAggregatorWithOptions(
+		5*time.Minute,
+		zap.NewNop(),
+		WithClock(func() time.Time { return currentTime }),
+		WithMaxBufferSize(100),
+	)
+
+	// Request 1: first pod fires HighCPU on node-1.
+	a1 := makeAlert("HighCPU", "prod", "pod-1", "node-1", "warning", currentTime)
+	g1, err := agg.Aggregate(context.Background(), []model.Alert{a1})
+	require.NoError(t, err)
+	require.Len(t, g1, 1)
+	assert.Equal(t, 1, g1[0].Count)
+
+	// Request 2 (1m later): exact duplicate of a1 is suppressed by sliding window.
+	currentTime = currentTime.Add(time.Minute)
+	g2, err := agg.Aggregate(context.Background(), []model.Alert{a1})
+	require.NoError(t, err)
+	assert.Empty(t, g2, "duplicate alert within sliding window must be suppressed")
+
+	// Request 3 (2m later): second pod on same node correlates with buffered a1.
+	currentTime = currentTime.Add(time.Minute)
+	a2 := makeAlert("HighCPU", "prod", "pod-2", "node-1", "warning", currentTime)
+	g3, err := agg.Aggregate(context.Background(), []model.Alert{a2})
+	require.NoError(t, err)
+	require.Len(t, g3, 1)
+	assert.Equal(t, PatternSameNode, g3[0].Pattern)
+	assert.Equal(t, 2, g3[0].Count)
+
+	// Request 4 (after window expires): a1 is accepted again as a fresh alert.
+	currentTime = currentTime.Add(10 * time.Minute)
+	a1Later := makeAlert("HighCPU", "prod", "pod-1", "node-1", "warning", currentTime)
+	g4, err := agg.Aggregate(context.Background(), []model.Alert{a1Later})
+	require.NoError(t, err)
+	require.Len(t, g4, 1)
+	assert.Equal(t, 1, g4[0].Count)
+}
+
+func TestAggregate_ConcurrentAccessRaceSafe(t *testing.T) {
+	agg := NewSlidingWindowAggregatorWithOptions(5*time.Minute, zap.NewNop(), WithMaxBufferSize(50))
+	base := time.Now()
+
+	var wg sync.WaitGroup
+	for w := 0; w < 8; w++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				a := makeAlert("HighCPU", "prod", fmt.Sprintf("pod-%d-%d", worker, i), "node-1", "warning", base.Add(time.Duration(i)*time.Second))
+				_, err := agg.Aggregate(context.Background(), []model.Alert{a})
+				assert.NoError(t, err)
+			}
+		}(w)
+	}
+	wg.Wait()
 }

@@ -3,11 +3,15 @@ package agent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/cloudwego/eino/adk"
 	einomodel "github.com/cloudwego/eino/components/model"
@@ -17,6 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
+	"github.com/sre/alert-analysis-agent/internal/aggregator"
 	"github.com/sre/alert-analysis-agent/internal/config"
 	"github.com/sre/alert-analysis-agent/internal/model"
 	"github.com/sre/alert-analysis-agent/internal/session"
@@ -518,4 +523,200 @@ func TestAlertAnalyzerV2_AnalyzeWithRAG_PropagatesErrors(t *testing.T) {
 	require.Error(t, err)
 	assert.Nil(t, res)
 	assert.Contains(t, err.Error(), "upstream quota exceeded")
+}
+
+// ---------------------------------------------------------------------------
+// Slice 2: Batch group summary, bounded concurrency, failure surfacing, chat trimming
+// ---------------------------------------------------------------------------
+
+func TestAlertAnalyzerV2_AnalyzeBatch_PassesFullGroupSummary(t *testing.T) {
+	cfg := testConfig(t)
+	now := time.Now()
+
+	var capturedPrompt string
+	mockModel := &mockChatModel{
+		handlers: []func(context.Context, []*schema.Message) (*schema.Message, error){
+			func(_ context.Context, input []*schema.Message) (*schema.Message, error) {
+				if len(input) >= 2 {
+					capturedPrompt = input[1].Content
+				}
+				return schema.AssistantMessage(`{"severityAssessment":"critical","rootCauseHypothesis":"node-1 saturation","relatedMetrics":[],"suggestedActions":["drain node-1"],"confidenceScore":0.9}`, nil), nil
+			},
+		},
+	}
+
+	v2cfg := ToV2Config(cfg)
+	v2cfg.EnableAggregator = true
+	v2cfg.EnableSession = false
+
+	v2, err := NewV2AnalyzerWithModel(cfg, zap.NewNop(), v2cfg, mockModel, []tool.BaseTool{})
+	require.NoError(t, err)
+
+	alerts := []model.Alert{
+		{
+			AlertName:   "HighCPU",
+			Severity:    "warning",
+			Status:      "firing",
+			Namespace:   "prod",
+			Pod:         "api-pod-1",
+			Node:        "worker-node-1",
+			StartsAt:    now,
+			Fingerprint: "fp-1",
+			Labels:      map[string]string{"service": "order-api"},
+		},
+		{
+			AlertName:   "HighCPU",
+			Severity:    "warning",
+			Status:      "firing",
+			Namespace:   "prod",
+			Pod:         "api-pod-2",
+			Node:        "worker-node-1",
+			StartsAt:    now.Add(30 * time.Second),
+			Fingerprint: "fp-2",
+			Labels:      map[string]string{"service": "order-api"},
+		},
+		{
+			AlertName:   "HighCPU",
+			Severity:    "warning",
+			Status:      "firing",
+			Namespace:   "prod",
+			Pod:         "api-pod-3",
+			Node:        "worker-node-1",
+			StartsAt:    now.Add(60 * time.Second),
+			Fingerprint: "fp-3",
+			Labels:      map[string]string{"service": "payment-api"},
+		},
+	}
+
+	results, groups, err := v2.AnalyzeBatch(context.Background(), alerts)
+	require.NoError(t, err)
+	require.Len(t, groups, 1)
+	require.Len(t, results, 1)
+	assert.Equal(t, aggregator.PatternSameNode, groups[0].Pattern)
+
+	// Prompt must include full AlertGroup summary rather than only alerts[0].
+	assert.Contains(t, capturedPrompt, "same_node")
+	assert.Contains(t, capturedPrompt, "告警总数: 3")
+	assert.Contains(t, capturedPrompt, "api-pod-1")
+	assert.Contains(t, capturedPrompt, "api-pod-2")
+	assert.Contains(t, capturedPrompt, "api-pod-3")
+	assert.Contains(t, capturedPrompt, "worker-node-1")
+	assert.Contains(t, capturedPrompt, "order-api")
+	assert.Contains(t, capturedPrompt, "payment-api")
+}
+
+func TestAlertAnalyzerV2_AnalyzeBatch_BoundedConcurrencyAndErrorSurfacing(t *testing.T) {
+	cfg := testConfig(t)
+	now := time.Now()
+
+	var (
+		inFlight atomic.Int32
+		maxSeen  atomic.Int32
+	)
+	mockModel := &mockChatModel{
+		handlers: []func(context.Context, []*schema.Message) (*schema.Message, error){
+			func(_ context.Context, _ []*schema.Message) (*schema.Message, error) {
+				cur := inFlight.Add(1)
+				for {
+					prev := maxSeen.Load()
+					if cur <= prev || maxSeen.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				time.Sleep(40 * time.Millisecond)
+				inFlight.Add(-1)
+				return schema.AssistantMessage(`{"severityAssessment":"medium","rootCauseHypothesis":"ok","relatedMetrics":[],"suggestedActions":[],"confidenceScore":0.8}`, nil), nil
+			},
+		},
+	}
+
+	v2cfg := ToV2Config(cfg)
+	v2cfg.EnableAggregator = true
+	v2cfg.EnableSession = false
+	v2cfg.MaxConcurrency = 2
+
+	v2, err := NewV2AnalyzerWithModel(cfg, zap.NewNop(), v2cfg, mockModel, []tool.BaseTool{})
+	require.NoError(t, err)
+
+	// 5 distinct groups (different namespaces, pods, alertnames).
+	alerts := make([]model.Alert, 5)
+	for i := 0; i < 5; i++ {
+		alerts[i] = model.Alert{
+			AlertName:   fmt.Sprintf("Alert-%d", i),
+			Severity:    "warning",
+			Status:      "firing",
+			Namespace:   fmt.Sprintf("ns-%d", i),
+			Pod:         fmt.Sprintf("pod-%d", i),
+			Node:        fmt.Sprintf("node-%d", i),
+			StartsAt:    now,
+			Fingerprint: fmt.Sprintf("fp-conc-%d", i),
+		}
+	}
+
+	results, groups, err := v2.AnalyzeBatch(context.Background(), alerts)
+	require.NoError(t, err)
+	assert.Len(t, groups, 5)
+	assert.Len(t, results, 5)
+	assert.Equal(t, int32(2), maxSeen.Load(), "peak concurrency must respect MaxConcurrency=2")
+
+	// Verify total failure surfaces an error instead of returning ([], groups, nil).
+	failModel := &mockChatModel{
+		handlers: []func(context.Context, []*schema.Message) (*schema.Message, error){
+			func(_ context.Context, _ []*schema.Message) (*schema.Message, error) {
+				return nil, errors.New("model permanently unavailable")
+			},
+		},
+	}
+	v2Fail, err := NewV2AnalyzerWithModel(cfg, zap.NewNop(), v2cfg, failModel, []tool.BaseTool{})
+	require.NoError(t, err)
+
+	failResults, failGroups, failErr := v2Fail.AnalyzeBatch(context.Background(), alerts[:2])
+	require.Error(t, failErr, "total failure in AnalyzeBatch must surface error")
+	assert.Empty(t, failResults)
+	assert.Len(t, failGroups, 2)
+}
+
+func TestAlertAnalyzerV2_ChatTrimsLongHistoryKeepingInitialContextAndRecentTurns(t *testing.T) {
+	cfg := testConfig(t)
+	store := session.NewMemoryStore()
+	defer store.Close()
+
+	mockModel := &mockChatModel{
+		handlers: []func(context.Context, []*schema.Message) (*schema.Message, error){
+			func(_ context.Context, input []*schema.Message) (*schema.Message, error) {
+				// System message + trimmed history (max 4 messages -> <= 5 total).
+				assert.LessOrEqual(t, len(input), 5, "LLM input must be bounded by MaxHistoryMessages")
+				for _, m := range input {
+					assert.True(t, utf8.ValidString(m.Content), "trimmed message must remain valid UTF-8")
+				}
+				return schema.AssistantMessage("已收到最新追问，继续分析。", nil), nil
+			},
+		},
+	}
+
+	v2cfg := ToV2Config(cfg)
+	v2cfg.EnableSession = true
+	v2cfg.SessionStore = store
+	v2cfg.MaxHistoryMessages = 4
+	v2cfg.MaxHistoryChars = 2000
+
+	v2, err := NewV2AnalyzerWithModel(cfg, zap.NewNop(), v2cfg, mockModel, []tool.BaseTool{})
+	require.NoError(t, err)
+
+	// Run 5 turns so full history grows to 10 messages (> MaxHistoryMessages=4).
+	var sid string
+	for turn := 1; turn <= 5; turn++ {
+		msg := fmt.Sprintf("第%d轮追问：告警根因排查上下文 %s", turn, strings.Repeat("日志信息", 10))
+		resp, err := v2.Chat(context.Background(), sid, msg)
+		require.NoError(t, err)
+		sid = resp.SessionID
+	}
+
+	inputs := mockModel.recordedInputs()
+	require.Len(t, inputs, 5)
+	lastCall := inputs[4]
+	// Index 0 = system, index 1 = initial turn 1 context, last = turn 5 prompt.
+	require.Len(t, lastCall, 5)
+	assert.Contains(t, lastCall[1].Content, "第1轮追问", "initial alert context must be preserved")
+	assert.Contains(t, lastCall[len(lastCall)-1].Content, "第5轮追问", "latest user turn must be preserved")
 }

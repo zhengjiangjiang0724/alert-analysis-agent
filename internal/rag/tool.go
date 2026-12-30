@@ -4,10 +4,13 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/components/tool/utils"
 )
+
+const maxPreviewRunes = 800
 
 // retrieverToolInput defines the input schema for the search_historical_cases
 // Eino tool.
@@ -43,7 +46,7 @@ func NewRetrieverTool(retriever Retriever) (tool.BaseTool, error) {
 // retrieverToolHandler executes the retrieval and formats the results into a
 // human-readable string for the LLM.
 func retrieverToolHandler(ctx context.Context, retriever Retriever, input *retrieverToolInput) (string, error) {
-	if input.Query == "" {
+	if input == nil || strings.TrimSpace(input.Query) == "" {
 		return "", fmt.Errorf("query parameter is required")
 	}
 
@@ -75,18 +78,39 @@ func retrieverToolHandler(ctx context.Context, retriever Retriever, input *retri
 		writeMetaField(&sb, "Timestamp", doc.Metadata["timestamp"])
 		writeMetaField(&sb, "Resolution Time", doc.Metadata["resolution_time"])
 		writeMetaField(&sb, "Root Cause", doc.Metadata["root_cause"])
+		writeMetaField(&sb, "Section", doc.Metadata["section"])
 
-		// Include a content preview (truncated to avoid overwhelming the
-		// context window).
-		preview := doc.Content
-		if len(preview) > 800 {
-			preview = preview[:800] + "\n...(truncated)"
+		// Include a UTF-8-safe content preview truncated on rune boundaries.
+		preview, truncated := truncateUTF8Runes(doc.Content, maxPreviewRunes)
+		if truncated {
+			preview += "\n...(truncated)"
 		}
 		sb.WriteString(fmt.Sprintf("\n%s\n\n", preview))
 		sb.WriteString("---\n\n")
 	}
 
 	return sb.String(), nil
+}
+
+// truncateUTF8Runes safely truncates s to at most maxRunes Unicode runes
+// without splitting multi-byte UTF-8 sequences. It also replaces any invalid
+// UTF-8 bytes so the returned string is guaranteed to be valid UTF-8.
+func truncateUTF8Runes(s string, maxRunes int) (string, bool) {
+	if !utf8.ValidString(s) {
+		s = strings.ToValidUTF8(s, "\uFFFD")
+	}
+	if maxRunes <= 0 {
+		return "", len(s) > 0
+	}
+
+	count := 0
+	for byteIdx := range s {
+		if count == maxRunes {
+			return s[:byteIdx], true
+		}
+		count++
+	}
+	return s, false
 }
 
 // writeMetaField appends a formatted metadata line to the builder if the

@@ -21,12 +21,13 @@ const (
 // MemoryStore is a thread-safe, in-memory session store with TTL-based expiration.
 // It is suitable for MVP and single-instance deployments.
 type MemoryStore struct {
-	mu       sync.RWMutex
-	sessions map[string]*Session
-	ttl      time.Duration
-	maxSize  int
-	logger   *zap.Logger
-	stopCh   chan struct{}
+	mu        sync.RWMutex
+	sessions  map[string]*Session
+	ttl       time.Duration
+	maxSize   int
+	logger    *zap.Logger
+	stopCh    chan struct{}
+	closeOnce sync.Once
 
 	// Metrics
 	createsTotal int64
@@ -224,9 +225,13 @@ func (ms *MemoryStore) Delete(ctx context.Context, id string) error {
 }
 
 // Close stops the cleanup goroutine and releases resources.
-func (ms *MemoryStore) Close() {
-	close(ms.stopCh)
-	ms.logger.Info("memory session store closed")
+// It is idempotent and safe to call multiple times concurrently.
+func (ms *MemoryStore) Close() error {
+	ms.closeOnce.Do(func() {
+		close(ms.stopCh)
+		ms.logger.Info("memory session store closed")
+	})
+	return nil
 }
 
 // cleanupLoop periodically removes expired sessions.
