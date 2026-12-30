@@ -17,8 +17,8 @@ import (
 
 	"go.uber.org/zap"
 
-	"github.com/sre/alert-analysis-agent/internal/metrics"
-	"github.com/sre/alert-analysis-agent/internal/model"
+	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/metrics"
+	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/model"
 )
 
 // DingTalkNotifier sends markdown messages to a DingTalk webhook.
@@ -153,30 +153,30 @@ func (d *DingTalkNotifier) buildMessage(result *model.AnalysisResult) dingTalkMe
 	var b strings.Builder
 
 	// Title line with severity badge
-	b.WriteString(fmt.Sprintf("## %s 告警: %s\n\n", severityBadge(alert.Severity), alert.AlertName))
+	fmt.Fprintf(&b, "## %s 告警: %s\n\n", severityBadge(alert.Severity), alert.AlertName)
 
 	// Basic Info section
 	b.WriteString("### 基本信息\n\n")
-	b.WriteString(fmt.Sprintf("- **告警名称**: %s\n", alert.AlertName))
-	b.WriteString(fmt.Sprintf("- **严重性**: %s\n", alert.Severity))
-	b.WriteString(fmt.Sprintf("- **命名空间**: %s\n", alert.Namespace))
-	b.WriteString(fmt.Sprintf("- **Pod**: %s\n", alert.Pod))
-	b.WriteString(fmt.Sprintf("- **节点**: %s\n", alert.Node))
-	b.WriteString(fmt.Sprintf("- **持续时间**: %s\n\n", alert.Duration().Round(time.Second)))
+	fmt.Fprintf(&b, "- **告警名称**: %s\n", alert.AlertName)
+	fmt.Fprintf(&b, "- **严重性**: %s\n", alert.Severity)
+	fmt.Fprintf(&b, "- **命名空间**: %s\n", alert.Namespace)
+	fmt.Fprintf(&b, "- **Pod**: %s\n", alert.Pod)
+	fmt.Fprintf(&b, "- **节点**: %s\n", alert.Node)
+	fmt.Fprintf(&b, "- **持续时间**: %s\n\n", alert.Duration().Round(time.Second))
 
 	// Severity Assessment
 	b.WriteString("### 严重性评估\n\n")
-	b.WriteString(fmt.Sprintf("%s\n\n", result.SeverityAssessment))
+	fmt.Fprintf(&b, "%s\n\n", result.SeverityAssessment)
 
 	// Root Cause Hypothesis
 	b.WriteString("### 根因假设\n\n")
-	b.WriteString(fmt.Sprintf("%s\n\n", result.RootCauseHypothesis))
+	fmt.Fprintf(&b, "%s\n\n", result.RootCauseHypothesis)
 
 	// Related Metrics
 	if len(result.RelatedMetrics) > 0 {
 		b.WriteString("### 相关指标\n\n")
 		for _, m := range result.RelatedMetrics {
-			b.WriteString(fmt.Sprintf("- %s\n", m))
+			fmt.Fprintf(&b, "- %s\n", m)
 		}
 		b.WriteString("\n")
 	}
@@ -185,17 +185,17 @@ func (d *DingTalkNotifier) buildMessage(result *model.AnalysisResult) dingTalkMe
 	if len(result.SuggestedActions) > 0 {
 		b.WriteString("### 处置建议\n\n")
 		for i, action := range result.SuggestedActions {
-			b.WriteString(fmt.Sprintf("%d. %s\n", i+1, action))
+			fmt.Fprintf(&b, "%d. %s\n", i+1, action)
 		}
 		b.WriteString("\n")
 	}
 
 	// Confidence Score
-	b.WriteString(fmt.Sprintf("### 置信度\n\n**%.0f%%**\n\n", result.ConfidenceScore*100))
+	fmt.Fprintf(&b, "### 置信度\n\n**%.0f%%**\n\n", result.ConfidenceScore*100)
 
 	// Footer
 	b.WriteString("---\n")
-	b.WriteString(fmt.Sprintf("> 分析时间: %s\n", result.AnalysisTime.Format("2006-01-02 15:04:05 MST")))
+	fmt.Fprintf(&b, "> 分析时间: %s\n", result.AnalysisTime.Format("2006-01-02 15:04:05 MST"))
 
 	title := fmt.Sprintf("%s %s [%s]", severityBadge(alert.Severity), alert.AlertName, alert.Severity)
 

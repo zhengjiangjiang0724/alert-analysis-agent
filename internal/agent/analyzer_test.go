@@ -21,11 +21,11 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
-	"github.com/sre/alert-analysis-agent/internal/aggregator"
-	"github.com/sre/alert-analysis-agent/internal/config"
-	"github.com/sre/alert-analysis-agent/internal/model"
-	"github.com/sre/alert-analysis-agent/internal/session"
-	"github.com/sre/alert-analysis-agent/internal/tools"
+	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/aggregator"
+	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/config"
+	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/model"
+	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/session"
+	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/tools"
 )
 
 // mockChatModel implements einomodel.ToolCallingChatModel for real Eino ADK tests.
@@ -221,14 +221,12 @@ func TestBuildAlertPrompt_UntrustedBoundaryAndSystemPrompt(t *testing.T) {
 func countOccurrences(s, substr string) int {
 	count := 0
 	for idx := 0; ; {
-		pos := len(s)
-		if i := indexFrom(s, substr, idx); i >= 0 {
-			pos = i
-			count++
-			idx = pos + len(substr)
-		} else {
+		i := indexFrom(s, substr, idx)
+		if i < 0 {
 			break
 		}
+		count++
+		idx = i + len(substr)
 	}
 	return count
 }

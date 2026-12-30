@@ -30,15 +30,15 @@ build: ## Build the binary with version/commit/date ldflags
 	@mkdir -p $(BUILD_DIR)
 	go build -ldflags "$(LDFLAGS)" -o $(BUILD_DIR)/$(BINARY_NAME) ./cmd/...
 
-test: ## Run all tests
-	go test ./...
+test: ## Run all tests with race detector
+	go test -race -count=1 ./...
 
 lint: ## Run golangci-lint
 	golangci-lint run
 
-fmt: ## Format code with gofmt and goimports
+fmt: ## Format code with gofmt (and goimports if installed)
 	gofmt -w .
-	goimports -w .
+	@if command -v goimports >/dev/null 2>&1; then goimports -local github.com/zhengjiangjiang0724/alert-analysis-agent -w .; fi
 
 docker-build: ## Build Docker image
 	docker build -t $(DOCKER_IMAGE):$(DOCKER_TAG) \
@@ -57,7 +57,7 @@ run: build ## Run the serve command
 	./$(BUILD_DIR)/$(BINARY_NAME) serve
 
 analyze: build ## Run analyze with sample input
-	./$(BUILD_DIR)/$(BINARY_NAME) analyze --input examples/sample-alert.json
+	./$(BUILD_DIR)/$(BINARY_NAME) analyze --file examples/sample-alert.json
 
 tidy: ## Run go mod tidy
 	go mod tidy

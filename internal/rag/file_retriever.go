@@ -17,7 +17,7 @@ import (
 
 	"go.uber.org/zap"
 
-	"github.com/sre/alert-analysis-agent/internal/metrics"
+	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/metrics"
 )
 
 // defaultCacheTTL is the duration for which loaded documents remain valid
@@ -620,16 +620,6 @@ func computeBM25Score(keywords []string, item indexedDoc, entry *cacheEntry) flo
 	}
 
 	return score
-}
-
-// computeScore returns a single-document relevance score for doc given the
-// query keywords using exact token matching (kept for direct callers/tests).
-func computeScore(keywords []string, doc Document) float64 {
-	if len(keywords) == 0 {
-		return 0
-	}
-	entry := buildCacheEntry([]Document{doc})
-	return computeBM25Score(keywords, entry.docs[0], entry)
 }
 
 // extractKeywords tokenizes a query into deduplicated, meaningful search tokens

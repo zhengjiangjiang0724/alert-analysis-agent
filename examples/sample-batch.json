@@ -14,12 +14,12 @@
     "annotations": {
       "summary": "High CPU usage on api-server pod",
       "description": "CPU usage has exceeded 90% for more than 5 minutes on pod api-server-7d8f9c-x2k4p.",
-      "runbook_url": "https://wiki.internal/runbooks/high-cpu"
+      "runbook_url": "https://wiki.example.com/runbooks/high-cpu"
     },
     "startsAt": "2024-03-20T10:00:00Z",
     "endsAt": "0001-01-01T00:00:00Z",
     "fingerprint": "a1b2c3d4e5f6",
-    "generatorURL": "http://prometheus.internal:9090/graph?g0.expr=rate(container_cpu_usage_seconds_total[5m])",
+    "generatorURL": "https://prometheus.example.com/graph?g0.expr=rate(container_cpu_usage_seconds_total[5m])",
     "namespace": "production",
     "pod": "api-server-7d8f9c-x2k4p",
     "node": "worker-node-03"
@@ -39,12 +39,12 @@
     "annotations": {
       "summary": "High CPU usage on api-server pod - continued",
       "description": "CPU usage still above 90% threshold, now 15 minutes. Possible memory pressure causing GC overhead.",
-      "runbook_url": "https://wiki.internal/runbooks/high-cpu"
+      "runbook_url": "https://wiki.example.com/runbooks/high-cpu"
     },
     "startsAt": "2024-03-20T10:15:00Z",
     "endsAt": "0001-01-01T00:00:00Z",
     "fingerprint": "a1b2c3d4e5f7",
-    "generatorURL": "http://prometheus.internal:9090/graph?g0.expr=rate(container_cpu_usage_seconds_total[5m])",
+    "generatorURL": "https://prometheus.example.com/graph?g0.expr=rate(container_cpu_usage_seconds_total[5m])",
     "namespace": "production",
     "pod": "api-server-7d8f9c-x2k4p",
     "node": "worker-node-03"
@@ -64,12 +64,12 @@
     "annotations": {
       "summary": "Memory usage climbing on api-server",
       "description": "Memory at 85% of limit on api-server-7d8f9c-x2k4p. Correlated with CPU spike - possible memory leak.",
-      "runbook_url": "https://wiki.internal/runbooks/high-memory"
+      "runbook_url": "https://wiki.example.com/runbooks/high-memory"
     },
     "startsAt": "2024-03-20T10:05:00Z",
     "endsAt": "0001-01-01T00:00:00Z",
     "fingerprint": "b2c3d4e5f6a7",
-    "generatorURL": "http://prometheus.internal:9090/graph?g0.expr=container_memory_working_set_bytes",
+    "generatorURL": "https://prometheus.example.com/graph?g0.expr=container_memory_working_set_bytes",
     "namespace": "production",
     "pod": "api-server-7d8f9c-x2k4p",
     "node": "worker-node-03"
@@ -89,12 +89,12 @@
     "annotations": {
       "summary": "Payment service pod in CrashLoopBackOff",
       "description": "Pod payment-service-5f8b7c-m3n9p has restarted 5 times in the last 30 minutes. Last exit code: 137 (OOMKilled).",
-      "runbook_url": "https://wiki.internal/runbooks/crashloop"
+      "runbook_url": "https://wiki.example.com/runbooks/crashloop"
     },
     "startsAt": "2024-03-20T11:00:00Z",
     "endsAt": "0001-01-01T00:00:00Z",
     "fingerprint": "c3d4e5f6a7b9",
-    "generatorURL": "http://prometheus.internal:9090/graph?g0.expr=kube_pod_container_status_restarts_total",
+    "generatorURL": "https://prometheus.example.com/graph?g0.expr=kube_pod_container_status_restarts_total",
     "namespace": "production",
     "pod": "payment-service-5f8b7c-m3n9p",
     "node": "worker-node-01"
@@ -114,12 +114,12 @@
     "annotations": {
       "summary": "High error rate on order-service",
       "description": "Error rate on order-service has exceeded 5% for 10 minutes. Currently at 12% 5xx responses. Likely downstream dependency issue with payment-service.",
-      "runbook_url": "https://wiki.internal/runbooks/high-error-rate"
+      "runbook_url": "https://wiki.example.com/runbooks/high-error-rate"
     },
     "startsAt": "2024-03-20T11:10:00Z",
     "endsAt": "0001-01-01T00:00:00Z",
     "fingerprint": "d4e5f6a7b8c0",
-    "generatorURL": "http://prometheus.internal:9090/graph?g0.expr=rate(http_requests_total{code=~\"5..\"}[5m])",
+    "generatorURL": "https://prometheus.example.com/graph?g0.expr=rate(http_requests_total{code=~\"5..\"}[5m])",
     "namespace": "production",
     "pod": "order-service-9c2e1d-p4q7r",
     "node": "worker-node-02"

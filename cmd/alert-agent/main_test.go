@@ -8,7 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
-	"github.com/sre/alert-analysis-agent/internal/config"
+	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/config"
 )
 
 func TestBuildV2Config_UsesYAMLBaselineAndOnlyOverridesChangedFlags(t *testing.T) {

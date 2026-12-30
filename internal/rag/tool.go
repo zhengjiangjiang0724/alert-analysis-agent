@@ -65,12 +65,12 @@ func retrieverToolHandler(ctx context.Context, retriever Retriever, input *retri
 	}
 
 	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("Found %d relevant historical case(s):\n\n", len(docs)))
+	fmt.Fprintf(&sb, "Found %d relevant historical case(s):\n\n", len(docs))
 
 	for i, doc := range docs {
-		sb.WriteString(fmt.Sprintf("## Case %d: %s\n", i+1, doc.ID))
-		sb.WriteString(fmt.Sprintf("- **Source:** %s\n", doc.Source))
-		sb.WriteString(fmt.Sprintf("- **Relevance Score:** %.2f\n", doc.Score))
+		fmt.Fprintf(&sb, "## Case %d: %s\n", i+1, doc.ID)
+		fmt.Fprintf(&sb, "- **Source:** %s\n", doc.Source)
+		fmt.Fprintf(&sb, "- **Relevance Score:** %.2f\n", doc.Score)
 
 		// Emit key metadata fields if present.
 		writeMetaField(&sb, "Alert Name", doc.Metadata["alertname"])
@@ -85,7 +85,7 @@ func retrieverToolHandler(ctx context.Context, retriever Retriever, input *retri
 		if truncated {
 			preview += "\n...(truncated)"
 		}
-		sb.WriteString(fmt.Sprintf("\n%s\n\n", preview))
+		fmt.Fprintf(&sb, "\n%s\n\n", preview)
 		sb.WriteString("---\n\n")
 	}
 
@@ -117,6 +117,6 @@ func truncateUTF8Runes(s string, maxRunes int) (string, bool) {
 // value is non-empty.
 func writeMetaField(sb *strings.Builder, label, value string) {
 	if value != "" {
-		sb.WriteString(fmt.Sprintf("- **%s:** %s\n", label, value))
+		fmt.Fprintf(sb, "- **%s:** %s\n", label, value)
 	}
 }

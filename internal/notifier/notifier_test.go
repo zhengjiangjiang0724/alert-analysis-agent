@@ -13,10 +13,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sre/alert-analysis-agent/internal/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+
+	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/model"
 )
 
 // newTestAlert creates a sample alert for testing.

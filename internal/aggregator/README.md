@@ -45,7 +45,7 @@ import (
     "context"
     "time"
     "go.uber.org/zap"
-    "github.com/sre/alert-analysis-agent/internal/aggregator"
+    "github.com/zhengjiangjiang0724/alert-analysis-agent/internal/aggregator"
 )
 
 // Create aggregator with 5-minute sliding window
