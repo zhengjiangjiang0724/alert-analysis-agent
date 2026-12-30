@@ -1,10 +1,12 @@
 // Package aggregator identifies alert storms and groups related alerts to reduce noise.
 //
-// It implements a sliding-window aggregation algorithm that:
-//  1. Groups alerts by similarity (same alertname + overlapping labels)
-//  2. Merges groups whose time windows overlap
-//  3. Detects topological patterns (same_pod, same_namespace, same_node, cascade)
-//  4. Escalates severity when a group contains 3+ alerts within the window
+// It implements a thread-safe cross-request sliding-window aggregation algorithm that:
+//  1. Deduplicates alerts within and across requests inside the active window
+//  2. Groups alerts hierarchically (pod/node/namespace and non-K8s alertname+core labels)
+//  3. Rolls up correlated same-node and same-namespace storms across overlapping windows
+//  4. Detects topological patterns (cascade, same_pod, same_node, same_namespace, none)
+//  5. Escalates severity when a group reaches the configurable escalation threshold
+//  6. Produces deterministically sorted alert groups
 package aggregator
 
 import (
@@ -12,11 +14,13 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
 	"go.uber.org/zap"
 
+	"github.com/sre/alert-analysis-agent/internal/metrics"
 	"github.com/sre/alert-analysis-agent/internal/model"
 )
 
@@ -28,10 +32,30 @@ const (
 	// DefaultWindowDuration is the default sliding window size.
 	DefaultWindowDuration = 5 * time.Minute
 
-	// escalationThreshold is the minimum number of alerts in a group
-	// that triggers automatic severity escalation to "critical".
-	escalationThreshold = 3
+	// DefaultEscalationThreshold is the default minimum number of alerts in a
+	// group that triggers automatic severity escalation to "critical".
+	DefaultEscalationThreshold = 3
+
+	// DefaultMaxBufferSize bounds the cross-request sliding-window buffer.
+	DefaultMaxBufferSize = 10000
 )
+
+// coreNonK8sLabels defines the prioritized identifying labels used to bucket
+// non-Kubernetes alerts (those without namespace, pod, and node).
+var coreNonK8sLabels = []string{
+	"service",
+	"job",
+	"app",
+	"component",
+	"cluster",
+	"env",
+	"environment",
+	"instance",
+	"host",
+	"database",
+	"db",
+	"target",
+}
 
 // ---------------------------------------------------------------------------
 // Core types
@@ -39,13 +63,13 @@ const (
 
 // AlertGroup represents a set of correlated alerts produced by the aggregator.
 type AlertGroup struct {
-	GroupID   string         `json:"groupID"`
-	Alerts    []model.Alert  `json:"alerts"`
-	Pattern   string         `json:"pattern"`
-	StartTime time.Time      `json:"startTime"`
-	EndTime   time.Time      `json:"endTime"`
-	Count     int            `json:"count"`
-	Severity  string         `json:"severity"`
+	GroupID   string        `json:"groupID"`
+	Alerts    []model.Alert `json:"alerts"`
+	Pattern   string        `json:"pattern"`
+	StartTime time.Time     `json:"startTime"`
+	EndTime   time.Time     `json:"endTime"`
+	Count     int           `json:"count"`
+	Severity  string        `json:"severity"`
 }
 
 // Aggregator defines the contract for alert-storm detection implementations.
@@ -53,35 +77,96 @@ type Aggregator interface {
 	Aggregate(ctx context.Context, alerts []model.Alert) ([]AlertGroup, error)
 }
 
+// Option configures a SlidingWindowAggregator.
+type Option func(*SlidingWindowAggregator)
+
+// WithEscalationThreshold configures the minimum number of alerts in a group
+// required to escalate group severity to "critical".
+func WithEscalationThreshold(threshold int) Option {
+	return func(s *SlidingWindowAggregator) {
+		if threshold >= 1 {
+			s.escalationThreshold = threshold
+		}
+	}
+}
+
+// WithMaxBufferSize sets the maximum number of alerts retained in the
+// cross-request sliding-window buffer before oldest entries are evicted.
+func WithMaxBufferSize(maxSize int) Option {
+	return func(s *SlidingWindowAggregator) {
+		if maxSize >= 1 {
+			s.maxBufferSize = maxSize
+		}
+	}
+}
+
+// WithClock overrides the clock used for cross-request window expiration (useful for tests).
+func WithClock(clock func() time.Time) Option {
+	return func(s *SlidingWindowAggregator) {
+		if clock != nil {
+			s.clock = clock
+		}
+	}
+}
+
+type bufferedAlert struct {
+	alert      model.Alert
+	fp         string
+	observedAt time.Time
+}
+
 // ---------------------------------------------------------------------------
 // SlidingWindowAggregator
 // ---------------------------------------------------------------------------
 
 // SlidingWindowAggregator groups alerts using a configurable sliding time
-// window. It deduplicates by fingerprint, groups by similarity, merges
-// overlapping windows, detects patterns, and escalates severity when the
-// number of alerts in a group exceeds a threshold.
+// window with thread-safe cross-request buffering and bounded eviction.
 type SlidingWindowAggregator struct {
-	windowDuration time.Duration
-	logger         *zap.Logger
-	metrics        *Metrics
-	mu             sync.Mutex
+	windowDuration      time.Duration
+	escalationThreshold int
+	maxBufferSize       int
+	clock               func() time.Time
+	logger              *zap.Logger
+	metrics             *Metrics
+
+	mu     sync.Mutex
+	buffer []bufferedAlert
+	seen   map[string]time.Time
 }
 
-// NewSlidingWindowAggregator creates a new SlidingWindowAggregator.
-// If windowDuration is zero the default of 5 minutes is used.
+// NewSlidingWindowAggregator creates a new SlidingWindowAggregator with default
+// options. If windowDuration is zero, DefaultWindowDuration (5m) is used.
 func NewSlidingWindowAggregator(windowDuration time.Duration, logger *zap.Logger) *SlidingWindowAggregator {
+	return NewSlidingWindowAggregatorWithOptions(windowDuration, logger)
+}
+
+// NewSlidingWindowAggregatorWithOptions creates a SlidingWindowAggregator with
+// optional configuration overrides (e.g. escalation threshold, buffer limit).
+func NewSlidingWindowAggregatorWithOptions(windowDuration time.Duration, logger *zap.Logger, opts ...Option) *SlidingWindowAggregator {
 	if windowDuration <= 0 {
 		windowDuration = DefaultWindowDuration
 	}
 	if logger == nil {
 		logger = zap.NewNop()
 	}
-	return &SlidingWindowAggregator{
-		windowDuration: windowDuration,
-		logger:         logger,
-		metrics:        NewMetrics(),
+
+	s := &SlidingWindowAggregator{
+		windowDuration:      windowDuration,
+		escalationThreshold: DefaultEscalationThreshold,
+		maxBufferSize:       DefaultMaxBufferSize,
+		clock:               time.Now,
+		logger:              logger,
+		metrics:             NewMetrics(),
+		seen:                make(map[string]time.Time),
 	}
+
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+
+	return s
 }
 
 // Metrics returns the aggregator's metrics collector.
@@ -89,7 +174,8 @@ func (s *SlidingWindowAggregator) Metrics() *Metrics {
 	return s.metrics
 }
 
-// Aggregate performs sliding-window aggregation on the provided alerts.
+// Aggregate performs thread-safe cross-request sliding-window deduplication
+// and hierarchical topological aggregation on the provided alerts.
 func (s *SlidingWindowAggregator) Aggregate(ctx context.Context, alerts []model.Alert) ([]AlertGroup, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -98,44 +184,66 @@ func (s *SlidingWindowAggregator) Aggregate(ctx context.Context, alerts []model.
 	s.logger.Info("starting alert aggregation",
 		zap.Int("input_alert_count", len(alerts)),
 		zap.Duration("window_duration", s.windowDuration),
+		zap.Int("escalation_threshold", s.escalationThreshold),
 	)
 
-	// Step 0 – deduplicate by fingerprint.
-	deduped := s.deduplicateByFingerprint(alerts)
-	s.logger.Debug("after fingerprint deduplication",
-		zap.Int("original_count", len(alerts)),
-		zap.Int("deduped_count", len(deduped)),
-	)
+	if len(alerts) == 0 {
+		s.metrics.Record(0, nil)
+		metrics.RecordAggregation(0, 0)
+		return nil, nil
+	}
 
-	// Step 1 – sort by start time so we can apply the sliding window.
-	sort.Slice(deduped, func(i, j int) bool {
-		return deduped[i].StartsAt.Before(deduped[j].StartsAt)
-	})
+	// Step 0 – deduplicate incoming batch internally by fingerprint.
+	batchDeduped := s.deduplicateByFingerprint(alerts)
 
-	// Step 2 – group by composite key (alertname, namespace, pod/node).
-	buckets := s.groupByCompositeKey(deduped)
+	// Step 1 – cross-request sliding-window deduplication & active-window merge.
+	combined, freshFPs := s.ingestIntoWindow(batchDeduped)
+	if len(freshFPs) == 0 {
+		s.logger.Debug("all incoming alerts suppressed by cross-request sliding window",
+			zap.Int("input_count", len(alerts)),
+		)
+		s.metrics.Record(len(alerts), nil)
+		metrics.RecordAggregation(len(alerts), 0)
+		return nil, nil
+	}
 
-	// Step 3 – within each bucket, merge alerts whose time windows overlap.
+	// Step 2 – sort combined alerts deterministically by start time.
+	sortAlertsDeterministically(combined)
+
+	// Step 3 – Pass 1 grouping (pod/node/namespace or non-K8s alertname+core labels).
+	buckets := s.groupByCompositeKey(combined)
+
+	// Step 4 – merge overlapping sliding windows inside each Pass 1 bucket.
 	groups := s.mergeOverlappingWindows(buckets)
 
-	// Step 4 – detect pattern for each group.
+	// Step 5 – Pass 2 topological roll-up (same_node, then same_namespace) so
+	// multi-pod storms on a single node or namespace are correlated end-to-end.
+	groups = s.mergeTopologicalGroups(groups)
+
+	// Step 6 – retain only groups touched by at least one fresh alert from this call.
+	groups = filterGroupsWithFreshAlerts(groups, freshFPs)
+
+	// Step 7 – finalize each group deterministically (alerts order, pattern, severity, ID).
 	for i := range groups {
+		sortAlertsDeterministically(groups[i].Alerts)
+		groups[i].StartTime, groups[i].EndTime = computeTimeSpan(groups[i].Alerts)
 		groups[i].Pattern = s.detectPattern(groups[i].Alerts)
-	}
-
-	// Step 5 – calculate severity (max of all alerts, escalate if threshold met).
-	for i := range groups {
 		groups[i].Severity = s.calculateSeverity(groups[i].Alerts)
-	}
-
-	// Step 6 – assign group IDs.
-	for i := range groups {
-		groups[i].GroupID = s.generateGroupID(groups[i])
 		groups[i].Count = len(groups[i].Alerts)
+		groups[i].GroupID = s.generateGroupID(groups[i])
 	}
 
-	// Update metrics.
+	// Step 8 – sort output groups deterministically by StartTime, then GroupID.
+	sort.Slice(groups, func(i, j int) bool {
+		if !groups[i].StartTime.Equal(groups[j].StartTime) {
+			return groups[i].StartTime.Before(groups[j].StartTime)
+		}
+		return groups[i].GroupID < groups[j].GroupID
+	})
+
+	// Update internal and Prometheus metrics.
 	s.metrics.Record(len(alerts), groups)
+	metrics.RecordAggregation(len(alerts), len(groups))
 
 	s.logger.Info("alert aggregation complete",
 		zap.Int("input_alerts", len(alerts)),
@@ -147,17 +255,21 @@ func (s *SlidingWindowAggregator) Aggregate(ctx context.Context, alerts []model.
 }
 
 // ---------------------------------------------------------------------------
-// Step 0: Deduplication
+// Step 0 & 1: Deduplication and cross-request sliding-window buffer
 // ---------------------------------------------------------------------------
+
+func alertFingerprint(a model.Alert) string {
+	if a.Fingerprint != "" {
+		return a.Fingerprint
+	}
+	return fallbackFingerprint(a)
+}
 
 func (s *SlidingWindowAggregator) deduplicateByFingerprint(alerts []model.Alert) []model.Alert {
 	seen := make(map[string]struct{}, len(alerts))
 	out := make([]model.Alert, 0, len(alerts))
 	for _, a := range alerts {
-		fp := a.Fingerprint
-		if fp == "" {
-			fp = fallbackFingerprint(a)
-		}
+		fp := alertFingerprint(a)
 		if _, ok := seen[fp]; ok {
 			s.logger.Debug("deduplicated alert",
 				zap.String("fingerprint", fp),
@@ -171,27 +283,152 @@ func (s *SlidingWindowAggregator) deduplicateByFingerprint(alerts []model.Alert)
 	return out
 }
 
+// ingestIntoWindow synchronizes incoming alerts with the cross-request sliding
+// window buffer under s.mu. It evicts expired entries, suppresses duplicates
+// already seen within windowDuration, returns the active working set plus the
+// set of newly observed fingerprints, and enforces maxBufferSize.
+func (s *SlidingWindowAggregator) ingestIntoWindow(incoming []model.Alert) ([]model.Alert, map[string]struct{}) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := s.clock()
+
+	var latestIncoming time.Time
+	for _, a := range incoming {
+		if a.StartsAt.After(latestIncoming) {
+			latestIncoming = a.StartsAt
+		}
+	}
+
+	// Evict entries whose observation age or event-time distance exceeds windowDuration.
+	if len(s.buffer) > 0 {
+		kept := s.buffer[:0]
+		for _, entry := range s.buffer {
+			expiredByWall := now.Sub(entry.observedAt) > s.windowDuration
+			expiredByEvent := !latestIncoming.IsZero() && !entry.alert.StartsAt.IsZero() &&
+				latestIncoming.Sub(entry.alert.StartsAt) > s.windowDuration
+			if expiredByWall || expiredByEvent {
+				delete(s.seen, entry.fp)
+				continue
+			}
+			kept = append(kept, entry)
+		}
+		s.buffer = kept
+	}
+
+	freshFPs := make(map[string]struct{}, len(incoming))
+	freshAlerts := make([]model.Alert, 0, len(incoming))
+	for _, a := range incoming {
+		fp := alertFingerprint(a)
+		if _, exists := s.seen[fp]; exists {
+			continue
+		}
+		freshFPs[fp] = struct{}{}
+		freshAlerts = append(freshAlerts, a)
+	}
+
+	if len(freshAlerts) == 0 {
+		return nil, freshFPs
+	}
+
+	// Combine active buffered alerts with the newly received alerts so
+	// consecutive webhook bursts within the window correlate into one storm.
+	combined := make([]model.Alert, 0, len(s.buffer)+len(freshAlerts))
+	for _, entry := range s.buffer {
+		combined = append(combined, entry.alert)
+	}
+	combined = append(combined, freshAlerts...)
+
+	// Record fresh alerts in the cross-request buffer.
+	for _, a := range freshAlerts {
+		fp := alertFingerprint(a)
+		s.seen[fp] = now
+		s.buffer = append(s.buffer, bufferedAlert{
+			alert:      a,
+			fp:         fp,
+			observedAt: now,
+		})
+	}
+
+	// Enforce bounded buffer size by evicting oldest entries first.
+	if len(s.buffer) > s.maxBufferSize {
+		excess := len(s.buffer) - s.maxBufferSize
+		for i := 0; i < excess; i++ {
+			delete(s.seen, s.buffer[i].fp)
+		}
+		s.buffer = append([]bufferedAlert(nil), s.buffer[excess:]...)
+	}
+
+	return combined, freshFPs
+}
+
 // fallbackFingerprint produces a deterministic fingerprint when none is set.
 func fallbackFingerprint(a model.Alert) string {
 	h := sha256.New()
 	fmt.Fprintf(h, "%s|%s|%s|%s|%s", a.AlertName, a.Namespace, a.Pod, a.Node, a.StartsAt.Format(time.RFC3339Nano))
+	if a.Namespace == "" && a.Pod == "" && a.Node == "" && len(a.Labels) > 0 {
+		fmt.Fprintf(h, "|%s", nonK8sCoreLabelSignature(a.Labels))
+	}
 	return fmt.Sprintf("%x", h.Sum(nil))[:16]
 }
 
 // ---------------------------------------------------------------------------
-// Step 1: Composite-key grouping
+// Step 2: Hierarchical Composite-Key Grouping
 // ---------------------------------------------------------------------------
 
-// compositeKey returns a grouping key for an alert: (namespace, pod/node).
-// We don't include alertname here because we want to group related alerts
-// from the same source even if they have different names (e.g., HighCPU and
-// HighMemory from the same pod).
+// compositeKey returns a Pass 1 grouping key for an alert:
+//   - Kubernetes pod alert:       "pod|<namespace>|<pod>"
+//   - Kubernetes node alert:      "node|<namespace>|<node>"
+//   - Kubernetes namespace alert: "ns|<namespace>|<alertname>"
+//   - Non-K8s alert:              "ext|<alertname>|<core_labels>"
+//
+// Pod alerts intentionally omit alertname so different symptoms on the same
+// pod (e.g., HighCPU + HighMemory) correlate into same_pod / cascade groups.
+// Non-K8s alerts group by alertname + core identifying labels so unrelated
+// alerts without K8s metadata never collapse into "|".
 func compositeKey(a model.Alert) string {
-	target := a.Pod
-	if target == "" {
-		target = a.Node
+	switch {
+	case a.Pod != "":
+		return fmt.Sprintf("pod|%s|%s", a.Namespace, a.Pod)
+	case a.Node != "":
+		return fmt.Sprintf("node|%s|%s", a.Namespace, a.Node)
+	case a.Namespace != "":
+		return fmt.Sprintf("ns|%s|%s", a.Namespace, a.AlertName)
+	default:
+		sig := nonK8sCoreLabelSignature(a.Labels)
+		return fmt.Sprintf("ext|%s|%s", a.AlertName, sig)
 	}
-	return fmt.Sprintf("%s|%s", a.Namespace, target)
+}
+
+func nonK8sCoreLabelSignature(labels map[string]string) string {
+	if len(labels) == 0 {
+		return ""
+	}
+	var parts []string
+	for _, k := range coreNonK8sLabels {
+		if v := strings.TrimSpace(labels[k]); v != "" {
+			parts = append(parts, k+"="+v)
+		}
+	}
+	if len(parts) > 0 {
+		return strings.Join(parts, ",")
+	}
+
+	// Fallback: use all non-volatile labels in sorted order.
+	keys := make([]string, 0, len(labels))
+	for k := range labels {
+		if k == "alertname" || k == "severity" {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if v := strings.TrimSpace(labels[k]); v != "" {
+			parts = append(parts, k+"="+v)
+		}
+	}
+	return strings.Join(parts, ",")
 }
 
 func (s *SlidingWindowAggregator) groupByCompositeKey(alerts []model.Alert) map[string][]model.Alert {
@@ -207,41 +444,43 @@ func (s *SlidingWindowAggregator) groupByCompositeKey(alerts []model.Alert) map[
 }
 
 // ---------------------------------------------------------------------------
-// Step 2: Merge overlapping time windows
+// Step 3: Merge overlapping sliding time windows
 // ---------------------------------------------------------------------------
 
 func (s *SlidingWindowAggregator) mergeOverlappingWindows(buckets map[string][]model.Alert) []AlertGroup {
+	// Iterate bucket keys in sorted order for deterministic processing.
+	keys := make([]string, 0, len(buckets))
+	for k := range buckets {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
 	var groups []AlertGroup
 
-	for _, bucket := range buckets {
-		// Alerts are already sorted by StartsAt from the outer sort.
-		sort.Slice(bucket, func(i, j int) bool {
-			return bucket[i].StartsAt.Before(bucket[j].StartsAt)
-		})
+	for _, key := range keys {
+		bucket := buckets[key]
+		sortAlertsDeterministically(bucket)
 
-		// Greedily merge into groups whose window spans [earliest, latest+window].
 		var current *AlertGroup
 		for _, a := range bucket {
+			alertEnd := effectiveEndTime(a)
 			if current == nil {
 				current = &AlertGroup{
 					Alerts:    []model.Alert{a},
 					StartTime: a.StartsAt,
-					EndTime:   effectiveEndTime(a),
+					EndTime:   alertEnd,
 				}
 				continue
 			}
 
-			windowEnd := current.StartTime.Add(s.windowDuration)
-			alertEnd := effectiveEndTime(a)
-
+			// Sliding window boundary advances with the latest alert in the group.
+			windowEnd := current.EndTime.Add(s.windowDuration)
 			if a.StartsAt.Before(windowEnd) || a.StartsAt.Equal(windowEnd) {
-				// Overlap – merge into current group.
 				current.Alerts = append(current.Alerts, a)
 				if alertEnd.After(current.EndTime) {
 					current.EndTime = alertEnd
 				}
 			} else {
-				// No overlap – flush current group and start a new one.
 				groups = append(groups, *current)
 				current = &AlertGroup{
 					Alerts:    []model.Alert{a},
@@ -262,6 +501,166 @@ func (s *SlidingWindowAggregator) mergeOverlappingWindows(buckets map[string][]m
 	return groups
 }
 
+// mergeTopologicalGroups performs Pass 2 topological roll-up across groups
+// that share the same symptom (single AlertName) and overlapping time windows:
+//  1. Same-Node roll-up: multiple pods on the same node firing the same alert
+//  2. Same-Namespace roll-up: multiple pods/nodes in the same namespace firing the same alert
+func (s *SlidingWindowAggregator) mergeTopologicalGroups(groups []AlertGroup) []AlertGroup {
+	if len(groups) < 2 {
+		return groups
+	}
+
+	// Stage 1: Same-Node roll-up (shared AlertName + shared non-empty Node).
+	groups = s.rollUpByKey(groups, func(g AlertGroup) (string, bool) {
+		alertName, ok := singleAlertName(g.Alerts)
+		if !ok {
+			return "", false
+		}
+		node, ok := singleNonEmptyValue(g.Alerts, func(a model.Alert) string { return a.Node })
+		if !ok {
+			return "", false
+		}
+		return "node|" + alertName + "|" + node, true
+	})
+
+	// Stage 2: Same-Namespace roll-up (shared AlertName + shared non-empty Namespace).
+	groups = s.rollUpByKey(groups, func(g AlertGroup) (string, bool) {
+		alertName, ok := singleAlertName(g.Alerts)
+		if !ok {
+			return "", false
+		}
+		ns, ok := singleNonEmptyValue(g.Alerts, func(a model.Alert) string { return a.Namespace })
+		if !ok {
+			return "", false
+		}
+		return "ns|" + alertName + "|" + ns, true
+	})
+
+	return groups
+}
+
+func (s *SlidingWindowAggregator) rollUpByKey(groups []AlertGroup, keyFn func(AlertGroup) (string, bool)) []AlertGroup {
+	var passthrough []AlertGroup
+	byKey := make(map[string][]AlertGroup)
+
+	for _, g := range groups {
+		key, ok := keyFn(g)
+		if !ok {
+			passthrough = append(passthrough, g)
+			continue
+		}
+		byKey[key] = append(byKey[key], g)
+	}
+
+	keys := make([]string, 0, len(byKey))
+	for k := range byKey {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	merged := make([]AlertGroup, 0, len(groups))
+	merged = append(merged, passthrough...)
+
+	for _, k := range keys {
+		candidates := byKey[k]
+		sort.Slice(candidates, func(i, j int) bool {
+			return candidates[i].StartTime.Before(candidates[j].StartTime)
+		})
+
+		var current *AlertGroup
+		for _, g := range candidates {
+			if current == nil {
+				copied := g
+				copied.Alerts = append([]model.Alert(nil), g.Alerts...)
+				current = &copied
+				continue
+			}
+			if !g.StartTime.After(current.EndTime.Add(s.windowDuration)) {
+				current.Alerts = append(current.Alerts, g.Alerts...)
+				if g.StartTime.Before(current.StartTime) {
+					current.StartTime = g.StartTime
+				}
+				if g.EndTime.After(current.EndTime) {
+					current.EndTime = g.EndTime
+				}
+			} else {
+				merged = append(merged, *current)
+				copied := g
+				copied.Alerts = append([]model.Alert(nil), g.Alerts...)
+				current = &copied
+			}
+		}
+		if current != nil {
+			merged = append(merged, *current)
+		}
+	}
+
+	return merged
+}
+
+func singleAlertName(alerts []model.Alert) (string, bool) {
+	return singleNonEmptyValue(alerts, func(a model.Alert) string { return a.AlertName })
+}
+
+func singleNonEmptyValue(alerts []model.Alert, extractor func(model.Alert) string) (string, bool) {
+	if len(alerts) == 0 {
+		return "", false
+	}
+	val := extractor(alerts[0])
+	if val == "" {
+		return "", false
+	}
+	for _, a := range alerts[1:] {
+		if extractor(a) != val {
+			return "", false
+		}
+	}
+	return val, true
+}
+
+func filterGroupsWithFreshAlerts(groups []AlertGroup, freshFPs map[string]struct{}) []AlertGroup {
+	out := make([]AlertGroup, 0, len(groups))
+	for _, g := range groups {
+		for _, a := range g.Alerts {
+			if _, ok := freshFPs[alertFingerprint(a)]; ok {
+				out = append(out, g)
+				break
+			}
+		}
+	}
+	return out
+}
+
+func sortAlertsDeterministically(alerts []model.Alert) {
+	sort.Slice(alerts, func(i, j int) bool {
+		if !alerts[i].StartsAt.Equal(alerts[j].StartsAt) {
+			return alerts[i].StartsAt.Before(alerts[j].StartsAt)
+		}
+		fi, fj := alertFingerprint(alerts[i]), alertFingerprint(alerts[j])
+		if fi != fj {
+			return fi < fj
+		}
+		return alerts[i].AlertName < alerts[j].AlertName
+	})
+}
+
+func computeTimeSpan(alerts []model.Alert) (time.Time, time.Time) {
+	if len(alerts) == 0 {
+		return time.Time{}, time.Time{}
+	}
+	start := alerts[0].StartsAt
+	end := effectiveEndTime(alerts[0])
+	for _, a := range alerts[1:] {
+		if a.StartsAt.Before(start) {
+			start = a.StartsAt
+		}
+		if e := effectiveEndTime(a); e.After(end) {
+			end = e
+		}
+	}
+	return start, end
+}
+
 // effectiveEndTime returns the alert's EndsAt if set, otherwise StartsAt.
 func effectiveEndTime(a model.Alert) time.Time {
 	if !a.EndsAt.IsZero() {
@@ -271,7 +670,7 @@ func effectiveEndTime(a model.Alert) time.Time {
 }
 
 // ---------------------------------------------------------------------------
-// Step 3: Pattern detection
+// Step 4: Pattern detection
 // ---------------------------------------------------------------------------
 
 const (
@@ -332,10 +731,8 @@ func (s *SlidingWindowAggregator) detectPattern(alerts []model.Alert) string {
 }
 
 // isCascade infers a dependency-chain pattern by looking for the label
-// "depends_on" or by detecting alerts that appear sequentially with
-// increasing severity levels. A cascade is characterised by different
-// alert names arriving in a strict temporal sequence with each
-// subsequent alert starting after the previous one.
+// "depends_on"/"caused_by" or by detecting 3+ distinct alert names arriving in
+// strict temporal order on a shared resource.
 func isCascade(alerts []model.Alert) bool {
 	if len(alerts) < 2 {
 		return false
@@ -367,14 +764,12 @@ func isCascade(alerts []model.Alert) bool {
 		return false
 	}
 
-	// Check strict temporal ordering (each alert starts after the previous).
 	for i := 1; i < len(sorted); i++ {
 		if !sorted[i].StartsAt.After(sorted[i-1].StartsAt) {
 			return false
 		}
 	}
 
-	// Check that at least one alert references a shared resource.
 	sharedPod := hasSharedValue(sorted, func(a model.Alert) string { return a.Pod })
 	sharedNode := hasSharedValue(sorted, func(a model.Alert) string { return a.Node })
 	sharedNamespace := hasSharedValue(sorted, func(a model.Alert) string { return a.Namespace })
@@ -382,8 +777,6 @@ func isCascade(alerts []model.Alert) bool {
 	return sharedPod || sharedNode || sharedNamespace
 }
 
-// hasSharedValue returns true if at least two alerts share a non-empty
-// value returned by the extractor.
 func hasSharedValue(alerts []model.Alert, extractor func(model.Alert) string) bool {
 	seen := make(map[string]int)
 	for _, a := range alerts {
@@ -399,7 +792,6 @@ func hasSharedValue(alerts []model.Alert, extractor func(model.Alert) string) bo
 	return false
 }
 
-// uniqueValues returns the set of unique non-empty values produced by the extractor.
 func uniqueValues(alerts []model.Alert, extractor func(model.Alert) string) []string {
 	seen := make(map[string]struct{})
 	var out []string
@@ -417,10 +809,9 @@ func uniqueValues(alerts []model.Alert, extractor func(model.Alert) string) []st
 }
 
 // ---------------------------------------------------------------------------
-// Step 4: Severity calculation and escalation
+// Step 5: Severity calculation and escalation
 // ---------------------------------------------------------------------------
 
-// severityRank maps severity strings to a numeric rank for comparison.
 var severityRank = map[string]int{
 	"info":     0,
 	"warning":  1,
@@ -428,7 +819,7 @@ var severityRank = map[string]int{
 }
 
 // calculateSeverity returns the maximum severity of the alerts in the group.
-// If the group contains escalationThreshold or more alerts, the severity is
+// If the group contains at least s.escalationThreshold alerts, the severity is
 // automatically escalated to "critical".
 func (s *SlidingWindowAggregator) calculateSeverity(alerts []model.Alert) string {
 	maxRank := -1
@@ -437,7 +828,7 @@ func (s *SlidingWindowAggregator) calculateSeverity(alerts []model.Alert) string
 	for _, a := range alerts {
 		rank, ok := severityRank[a.Severity]
 		if !ok {
-			rank = 0 // unknown severities treated as info
+			rank = 0
 		}
 		if rank > maxRank {
 			maxRank = rank
@@ -445,12 +836,17 @@ func (s *SlidingWindowAggregator) calculateSeverity(alerts []model.Alert) string
 		}
 	}
 
-	if len(alerts) >= escalationThreshold {
+	threshold := s.escalationThreshold
+	if threshold < 1 {
+		threshold = DefaultEscalationThreshold
+	}
+
+	if len(alerts) >= threshold {
 		if maxSeverity != "critical" {
 			s.logger.Info("severity escalated to critical",
 				zap.Int("alert_count", len(alerts)),
 				zap.String("original_severity", maxSeverity),
-				zap.Int("threshold", escalationThreshold),
+				zap.Int("threshold", threshold),
 			)
 		}
 		return "critical"
@@ -460,17 +856,13 @@ func (s *SlidingWindowAggregator) calculateSeverity(alerts []model.Alert) string
 }
 
 // ---------------------------------------------------------------------------
-// Step 5: Group ID generation
+// Step 6: Group ID generation
 // ---------------------------------------------------------------------------
 
 func (s *SlidingWindowAggregator) generateGroupID(g AlertGroup) string {
 	h := sha256.New()
 	for _, a := range g.Alerts {
-		fp := a.Fingerprint
-		if fp == "" {
-			fp = fallbackFingerprint(a)
-		}
-		fmt.Fprint(h, fp)
+		fmt.Fprint(h, alertFingerprint(a))
 	}
 	return fmt.Sprintf("agg-%x", h.Sum(nil))[:16]
 }

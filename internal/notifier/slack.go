@@ -10,15 +10,19 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sre/alert-analysis-agent/internal/model"
 	"go.uber.org/zap"
+
+	"github.com/sre/alert-analysis-agent/internal/metrics"
+	"github.com/sre/alert-analysis-agent/internal/model"
 )
 
 // SlackNotifier sends Block Kit messages to a Slack incoming webhook.
 type SlackNotifier struct {
-	webhookURL string
-	timeout    time.Duration
-	logger     *zap.Logger
+	webhookURL  string
+	timeout     time.Duration
+	baseBackoff time.Duration
+	client      *http.Client
+	logger      *zap.Logger
 }
 
 // slackMessage is the top-level payload for a Slack webhook.
@@ -28,10 +32,10 @@ type slackMessage struct {
 
 // slackBlock represents a single Block Kit block.
 type slackBlock struct {
-	Type     string          `json:"type"`
-	Text     *slackTextObj   `json:"text,omitempty"`
-	Fields   []slackTextObj  `json:"fields,omitempty"`
-	Elements []slackTextObj  `json:"elements,omitempty"`
+	Type     string         `json:"type"`
+	Text     *slackTextObj  `json:"text,omitempty"`
+	Fields   []slackTextObj `json:"fields,omitempty"`
+	Elements []slackTextObj `json:"elements,omitempty"`
 }
 
 // slackTextObj represents a text composition object.
@@ -40,24 +44,48 @@ type slackTextObj struct {
 	Text string `json:"text"`
 }
 
+type slackAPIResponse struct {
+	OK    *bool  `json:"ok"`
+	Error string `json:"error"`
+}
+
+func validateSlackResponse(_ int, body []byte) error {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("ok")) {
+		return nil
+	}
+	if trimmed[0] == '{' {
+		var resp slackAPIResponse
+		if err := json.Unmarshal(trimmed, &resp); err == nil && resp.OK != nil && !*resp.OK {
+			return fmt.Errorf("slack API error: %s", resp.Error)
+		}
+	}
+	return nil
+}
+
 // Send delivers an analysis result as a Block Kit message to Slack.
 func (s *SlackNotifier) Send(ctx context.Context, result *model.AnalysisResult) error {
-	if result == nil {
-		return fmt.Errorf("analysis result is nil")
+	if result == nil || result.Alert == nil {
+		metrics.RecordNotification("slack", "failed")
+		return fmt.Errorf("analysis result and alert must not be nil")
+	}
+
+	logger := s.logger
+	if logger == nil {
+		logger = zap.NewNop()
 	}
 
 	msg := s.buildMessage(result)
 
 	body, err := json.Marshal(msg)
 	if err != nil {
+		metrics.RecordNotification("slack", "failed")
 		return fmt.Errorf("failed to marshal slack message: %w", err)
 	}
 
-	httpCtx, cancel := context.WithTimeout(ctx, s.timeout)
-	defer cancel()
-
-	req, err := http.NewRequestWithContext(httpCtx, http.MethodPost, s.webhookURL, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.webhookURL, bytes.NewReader(body))
 	if err != nil {
+		metrics.RecordNotification("slack", "failed")
 		return fmt.Errorf("failed to create slack request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
@@ -65,18 +93,31 @@ func (s *SlackNotifier) Send(ctx context.Context, result *model.AnalysisResult) 
 		return io.NopCloser(bytes.NewReader(body)), nil
 	}
 
-	s.logger.Info("sending slack notification",
+	logger.Info("sending slack notification",
 		zap.String("alert", result.Alert.AlertName),
 		zap.String("severity", result.Alert.Severity),
 	)
 
-	client := &http.Client{Timeout: s.timeout}
-	return sendWithRetry(ctx, client, req, s.logger)
+	timeout := s.timeout
+	if timeout <= 0 {
+		timeout = DefaultTimeout
+	}
+
+	err = sendWithRetryValidated(ctx, s.client, req, timeout, s.baseBackoff, logger, validateSlackResponse)
+	if err != nil {
+		metrics.RecordNotification("slack", "failed")
+		return err
+	}
+	metrics.RecordNotification("slack", "sent")
+	return nil
 }
 
 // buildMessage constructs the Slack Block Kit message from an analysis result.
 func (s *SlackNotifier) buildMessage(result *model.AnalysisResult) slackMessage {
 	alert := result.Alert
+	if alert == nil {
+		alert = &model.Alert{}
+	}
 	severityEmoji := severityEmoji(alert.Severity)
 
 	blocks := []slackBlock{

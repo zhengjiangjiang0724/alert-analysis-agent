@@ -228,6 +228,21 @@ func TestValidate_InvalidTimeoutsAndEnums(t *testing.T) {
 			mutate: func(c *Config) { c.Aggregator.MinAlertsForEscalation = 0 },
 			substr: "aggregator.min_alerts_for_escalation",
 		},
+		{
+			name:   "negative max concurrency",
+			mutate: func(c *Config) { c.Analysis.MaxConcurrency = -1 },
+			substr: "analysis.max_concurrency",
+		},
+		{
+			name:   "invalid notification min_severity",
+			mutate: func(c *Config) { c.Notification.MinSeverity = "urgent" },
+			substr: "notification.min_severity",
+		},
+		{
+			name:   "negative notification dedup_cooldown",
+			mutate: func(c *Config) { c.Notification.DedupCooldown = -time.Second },
+			substr: "notification.dedup_cooldown",
+		},
 	}
 
 	for _, tc := range cases {

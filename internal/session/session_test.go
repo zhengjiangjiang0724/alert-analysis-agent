@@ -9,6 +9,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/cloudwego/eino/schema"
 	"github.com/stretchr/testify/assert"
@@ -694,4 +695,112 @@ func TestFileStoreConcurrentCreateListDeleteRace(t *testing.T) {
 	}
 
 	wg.Wait()
+}
+
+// ---------------------------------------------------------------------------
+// Slice 2: Idempotent Close, FileStore TTL & max_sessions, history trimming
+// ---------------------------------------------------------------------------
+
+func TestMemoryStoreCloseIsIdempotent(t *testing.T) {
+	store := NewMemoryStore()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			assert.NotPanics(t, func() {
+				assert.NoError(t, store.Close())
+			})
+		}()
+	}
+	wg.Wait()
+	assert.NoError(t, store.Close())
+}
+
+func TestFileStoreTTLExpiration(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewFileStore(dir, WithFileStoreTTL(60*time.Millisecond))
+	require.NoError(t, err)
+	defer store.Close()
+
+	ctx := context.Background()
+	s1, err := store.Create(ctx, NewSession("alert-ttl"))
+	require.NoError(t, err)
+
+	_, err = store.Get(ctx, s1.ID)
+	require.NoError(t, err)
+
+	time.Sleep(90 * time.Millisecond)
+
+	_, err = store.Get(ctx, s1.ID)
+	assert.ErrorIs(t, err, ErrSessionExpired)
+
+	err = store.Append(ctx, s1.ID, Message{Role: RoleUser, Content: "late"})
+	assert.ErrorIs(t, err, ErrSessionExpired)
+
+	listed, err := store.List(ctx, "alert-ttl")
+	require.NoError(t, err)
+	assert.Empty(t, listed, "expired sessions must not appear in List")
+
+	// Creating a new session prunes expired session files from disk.
+	_, err = store.Create(ctx, NewSession("alert-ttl"))
+	require.NoError(t, err)
+	_, statErr := os.Stat(filepath.Join(dir, s1.ID+".json"))
+	assert.True(t, os.IsNotExist(statErr), "expired session file should be pruned on Create")
+}
+
+func TestFileStoreMaxSessionsEvictionPreservesIndexConsistency(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewFileStore(dir, WithFileStoreMaxSessions(3))
+	require.NoError(t, err)
+
+	ctx := context.Background()
+	ids := make([]string, 0, 4)
+	for i := 0; i < 4; i++ {
+		s, createErr := store.Create(ctx, NewSession("alert-cap"))
+		require.NoError(t, createErr)
+		ids = append(ids, s.ID)
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Oldest session (ids[0]) must have been evicted both from disk and index.
+	_, err = store.Get(ctx, ids[0])
+	assert.ErrorIs(t, err, ErrSessionNotFound)
+
+	// Reopen store to verify index.json consistency on disk.
+	reopened, err := NewFileStore(dir, WithFileStoreMaxSessions(3))
+	require.NoError(t, err)
+	listed, err := reopened.List(ctx, "alert-cap")
+	require.NoError(t, err)
+	require.Len(t, listed, 3)
+
+	present := make(map[string]bool, len(listed))
+	for _, s := range listed {
+		present[s.ID] = true
+	}
+	assert.False(t, present[ids[0]], "evicted oldest session must not be in reopened index")
+	assert.True(t, present[ids[1]])
+	assert.True(t, present[ids[2]])
+	assert.True(t, present[ids[3]])
+}
+
+func TestToTrimmedEinoMessages_SlidingWindowAndUTF8Safety(t *testing.T) {
+	s := NewSession("alert-trim")
+	s.AddUserMessage("初始告警上下文：支付服务 Pod OOMKilled")
+	for i := 1; i <= 8; i++ {
+		s.AddAssistantMessage(fmt.Sprintf("第%d轮分析：%s", i, strings.Repeat("诊断详情", 5)))
+		s.AddUserMessage(fmt.Sprintf("第%d轮追问：%s", i, strings.Repeat("补充指标", 5)))
+	}
+
+	// Limit to 5 messages and 400 runes.
+	msgs := s.ToTrimmedEinoMessages(5, 400)
+	require.LessOrEqual(t, len(msgs), 5)
+	require.GreaterOrEqual(t, len(msgs), 2)
+
+	assert.Contains(t, msgs[0].Content, "初始告警上下文", "must preserve initial alert context")
+	assert.Contains(t, msgs[len(msgs)-1].Content, "第8轮追问", "must preserve latest user message")
+	for _, m := range msgs {
+		assert.True(t, utf8.ValidString(m.Content), "trimmed content must be valid UTF-8")
+	}
 }

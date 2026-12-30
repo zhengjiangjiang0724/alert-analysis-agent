@@ -7,8 +7,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/stretchr/testify/assert"
@@ -90,4 +92,62 @@ func TestRunbookTool_RespectsInjectedConfig(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, out, "HighMemoryUsage.md")
 	assert.Contains(t, out, "Check heap profile")
+}
+
+// ---------------------------------------------------------------------------
+// Slice 2: Prometheus response cap & auth headers, Runbook file size cap
+// ---------------------------------------------------------------------------
+
+func TestPrometheusTool_ResponseSizeCapAndAuthHeaders(t *testing.T) {
+	var gotAuth, gotCustom string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		gotCustom = r.Header.Get("X-Scope-OrgID")
+		w.Header().Set("Content-Type", "application/json")
+		// Emit oversized payload containing multi-byte UTF-8 characters.
+		payload := `{"status":"success","data":{"resultType":"vector","result":[{"metric":{"desc":"` + strings.Repeat("高负载告警", 200) + `"}}]}}`
+		_, _ = w.Write([]byte(payload))
+	}))
+	defer srv.Close()
+
+	promTool, err := NewPrometheusQueryToolWithConfig(PrometheusConfig{
+		Address:          srv.URL,
+		Timeout:          5 * time.Second,
+		BearerToken:      "prom-secret-token",
+		Headers:          map[string]string{"X-Scope-OrgID": "tenant-prod"},
+		MaxResponseBytes: 256,
+	})
+	require.NoError(t, err)
+
+	invokable, ok := promTool.(tool.InvokableTool)
+	require.True(t, ok)
+
+	out, err := invokable.InvokableRun(context.Background(), `{"query":"up"}`)
+	require.NoError(t, err)
+	assert.Equal(t, "Bearer prom-secret-token", gotAuth)
+	assert.Equal(t, "tenant-prod", gotCustom)
+	assert.Contains(t, out, "truncated")
+	assert.True(t, utf8.ValidString(out), "truncated prometheus output must remain valid UTF-8")
+}
+
+func TestRunbookTool_FileSizeCapUTF8Safe(t *testing.T) {
+	runbookDir := t.TempDir()
+	// Write a runbook exceeding the configured byte cap with Chinese multi-byte UTF-8 characters.
+	bigContent := "# HighCPUUsage\n\n" + strings.Repeat("排查步骤：检查容器 CPU 限流与 GC 停顿时间。\n", 50)
+	require.NoError(t, os.WriteFile(filepath.Join(runbookDir, "HighCPUUsage.md"), []byte(bigContent), 0600))
+
+	rbTool, err := NewRunbookLookupToolWithConfig(RunbookConfig{
+		Dir:          runbookDir,
+		MaxFileBytes: 200,
+	})
+	require.NoError(t, err)
+
+	invokable, ok := rbTool.(tool.InvokableTool)
+	require.True(t, ok)
+
+	out, err := invokable.InvokableRun(context.Background(), `{"alert_name":"HighCPUUsage"}`)
+	require.NoError(t, err)
+	assert.Contains(t, out, "truncated")
+	assert.True(t, utf8.ValidString(out), "truncated runbook content must remain valid UTF-8")
+	assert.Less(t, len(out), 400)
 }

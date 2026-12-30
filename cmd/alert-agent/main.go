@@ -284,7 +284,15 @@ func runServe(cmd *cobra.Command, _ []string) error {
 	// Map config.ServerConfig to server.Config.
 	serverCfg := mapServerConfig(cfg.Server)
 
-	var srv *server.Server
+	var (
+		srv      *server.Server
+		cleanups []func()
+	)
+	defer func() {
+		for i := len(cleanups) - 1; i >= 0; i-- {
+			cleanups[i]()
+		}
+	}()
 
 	if isV2Enabled(cmd, cfg) {
 		logger.Info("V2 mode enabled, initializing V2 analyzer...")
@@ -300,6 +308,13 @@ func runServe(cmd *cobra.Command, _ []string) error {
 				return fmt.Errorf("creating session store: %w", err)
 			}
 			v2cfg.SessionStore = sessionStore
+			if closer, ok := sessionStore.(io.Closer); ok {
+				cleanups = append(cleanups, func() {
+					if closeErr := closer.Close(); closeErr != nil {
+						logger.Warn("failed to close session store", zap.Error(closeErr))
+					}
+				})
+			}
 		}
 
 		// Construct V2 analyzer once; it shares a single ChatModel and tool set
@@ -307,6 +322,13 @@ func runServe(cmd *cobra.Command, _ []string) error {
 		v2Analyzer, err := agent.NewV2Analyzer(cfg, logger, v2cfg)
 		if err != nil {
 			return fmt.Errorf("creating V2 analyzer: %w", err)
+		}
+		if closer, ok := v2Analyzer.(io.Closer); ok {
+			cleanups = append(cleanups, func() {
+				if closeErr := closer.Close(); closeErr != nil {
+					logger.Warn("failed to close V2 analyzer", zap.Error(closeErr))
+				}
+			})
 		}
 
 		srv = server.NewV2(v2Analyzer, v2Analyzer, sessionStore, logger, serverCfg)
@@ -363,8 +385,12 @@ func mapServerConfig(sc config.ServerConfig) server.Config {
 
 	if sc.Timeout > 0 {
 		cfg.ReadTimeout = sc.Timeout
-		cfg.WriteTimeout = sc.Timeout
 		cfg.AnalysisTimeout = sc.Timeout
+		// Ensure WriteTimeout never cuts off long-running batch analyses.
+		minWrite := sc.Timeout + 15*time.Second
+		if cfg.WriteTimeout < minWrite {
+			cfg.WriteTimeout = minWrite
+		}
 	}
 
 	cfg.Auth = server.AuthConfig{
@@ -527,6 +553,13 @@ func runChat(cmd *cobra.Command, sessionID, alertID, message string) error {
 	v2Analyzer, err := agent.NewV2Analyzer(cfg, logger, v2cfg)
 	if err != nil {
 		return fmt.Errorf("creating V2 analyzer: %w", err)
+	}
+	if closer, ok := v2Analyzer.(io.Closer); ok {
+		defer func() {
+			if closeErr := closer.Close(); closeErr != nil {
+				logger.Warn("failed to close V2 analyzer", zap.Error(closeErr))
+			}
+		}()
 	}
 
 	// Get message from flag or stdin.

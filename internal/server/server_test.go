@@ -10,16 +10,20 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	einomodel "github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
+	"github.com/prometheus/common/expfmt"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/sre/alert-analysis-agent/internal/agent"
 	"github.com/sre/alert-analysis-agent/internal/aggregator"
@@ -410,4 +414,173 @@ func TestServer_SanitizesInternalErrorDetailsOnHTTP500(t *testing.T) {
 			assert.Contains(t, respBody, `"request_id"`, "500 response must include request_id for log correlation")
 		})
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Slice 2: Real Prometheus /metrics, 413 status code, V2 webhook routing, quiet notifier log
+// ---------------------------------------------------------------------------
+
+func TestServer_MetricsExposesValidPrometheusFormat(t *testing.T) {
+	mockModel := &serverMockChatModel{
+		handlers: []func(context.Context, []*schema.Message) (*schema.Message, error){
+			func(_ context.Context, _ []*schema.Message) (*schema.Message, error) {
+				return schema.AssistantMessage(`{"severityAssessment":"low","rootCauseHypothesis":"ok","relatedMetrics":[],"suggestedActions":[],"confidenceScore":0.8}`, nil), nil
+			},
+		},
+	}
+
+	srvCfg := DefaultConfig()
+	srvCfg.Auth = AuthConfig{Enabled: false}
+	srv, _ := newTestV2Server(t, mockModel, srvCfg)
+
+	// Trigger a couple of requests so HTTP metrics have samples.
+	healthReq := httptest.NewRequest(http.MethodGet, "/health", nil)
+	healthRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(healthRec, healthReq)
+	require.Equal(t, http.StatusOK, healthRec.Code)
+
+	metricsReq := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	metricsRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(metricsRec, metricsReq)
+
+	require.Equal(t, http.StatusOK, metricsRec.Code)
+	assert.Contains(t, metricsRec.Header().Get("Content-Type"), "text/plain")
+
+	// Parse output with Prometheus official text exposition parser.
+	var parser expfmt.TextParser
+	families, err := parser.TextToMetricFamilies(bytes.NewReader(metricsRec.Body.Bytes()))
+	require.NoError(t, err, "GET /metrics must return valid Prometheus exposition format")
+
+	assert.Contains(t, families, "alert_agent_http_requests_total")
+	assert.Contains(t, families, "alert_agent_http_request_duration_seconds")
+	assert.Contains(t, families, "alert_agent_analysis_total")
+	assert.Contains(t, families, "alert_agent_aggregator_groups_total")
+	assert.Contains(t, families, "alert_agent_rag_retrievals_total")
+	assert.Contains(t, families, "alert_agent_notifications_total")
+}
+
+func TestServer_OversizedRequestBodyReturns413(t *testing.T) {
+	mockModel := &serverMockChatModel{
+		handlers: []func(context.Context, []*schema.Message) (*schema.Message, error){
+			func(_ context.Context, _ []*schema.Message) (*schema.Message, error) {
+				return schema.AssistantMessage(`{}`, nil), nil
+			},
+		},
+	}
+
+	srvCfg := DefaultConfig()
+	srvCfg.Auth = AuthConfig{Enabled: false}
+	srvCfg.WebhookAuth = WebhookAuthConfig{Enabled: false}
+	srvCfg.MaxBodyBytes = 128 // tiny cap to trigger MaxBytesError
+	srv, _ := newTestV2Server(t, mockModel, srvCfg)
+
+	bigPayload := `{"alertname":"Big","message":"` + strings.Repeat("x", 512) + `"}`
+	bigBatch := `[{"alertname":"Big","annotations":{"desc":"` + strings.Repeat("x", 512) + `"}}]`
+
+	endpoints := []struct {
+		name string
+		path string
+		body string
+	}{
+		{"analyze", "/api/analyze", bigPayload},
+		{"analyze_v2", "/api/analyze/v2", bigPayload},
+		{"analyze_batch", "/api/analyze/batch", bigBatch},
+		{"chat", "/api/chat", bigPayload},
+		{"webhook", "/webhook/alertmanager", bigPayload},
+	}
+
+	for _, ep := range endpoints {
+		t.Run(ep.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, ep.path, strings.NewReader(ep.body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, req)
+
+			assert.Equal(t, http.StatusRequestEntityTooLarge, rec.Code, "expected 413 for %s, got %d body=%s", ep.path, rec.Code, rec.Body.String())
+		})
+	}
+}
+
+type spyV2Analyzer struct {
+	v1Calls    atomic.Int32
+	batchCalls atomic.Int32
+}
+
+func (s *spyV2Analyzer) Analyze(_ context.Context, a model.Alert) (*model.AnalysisResult, error) {
+	s.v1Calls.Add(1)
+	return &model.AnalysisResult{Alert: &a, ConfidenceScore: 0.7}, nil
+}
+
+func (s *spyV2Analyzer) AnalyzeWithRAG(_ context.Context, a model.Alert) (*model.AnalysisResult, error) {
+	return &model.AnalysisResult{Alert: &a, ConfidenceScore: 0.85}, nil
+}
+
+func (s *spyV2Analyzer) Chat(_ context.Context, sid, _ string) (*model.ChatResponse, error) {
+	return &model.ChatResponse{SessionID: sid, Reply: "ok"}, nil
+}
+
+func (s *spyV2Analyzer) AnalyzeBatch(_ context.Context, alerts []model.Alert) ([]model.AnalysisResult, []aggregator.AlertGroup, error) {
+	s.batchCalls.Add(1)
+	group := aggregator.AlertGroup{
+		GroupID:   "agg-v2-webhook",
+		Alerts:    alerts,
+		Pattern:   aggregator.PatternSameNode,
+		Count:     len(alerts),
+		Severity:  "critical",
+		StartTime: time.Now(),
+		EndTime:   time.Now(),
+	}
+	return []model.AnalysisResult{{Alert: &alerts[0], RootCauseHypothesis: "v2-storm", ConfidenceScore: 0.9}}, []aggregator.AlertGroup{group}, nil
+}
+
+func (s *spyV2Analyzer) Notify(_ context.Context, _ *model.AnalysisResult) error {
+	return agent.ErrNotifierNotEnabled
+}
+
+func TestServer_WebhookRoutesThroughV2PipelineWhenConfigured(t *testing.T) {
+	spy := &spyV2Analyzer{}
+	core, recordedLogs := observer.New(zap.WarnLevel)
+	logger := zap.New(core)
+
+	srvCfg := DefaultConfig()
+	srvCfg.Auth = AuthConfig{Enabled: false}
+	srvCfg.WebhookAuth = WebhookAuthConfig{Enabled: false}
+	srv := NewV2(spy, spy, nil, logger, srvCfg)
+
+	payload := `{"version":"4","groupKey":"g-storm","status":"firing","alerts":[
+		{"status":"firing","labels":{"alertname":"HighCPU","pod":"p1","node":"n1","severity":"warning"},"startsAt":"2026-01-01T00:00:00Z"},
+		{"status":"firing","labels":{"alertname":"HighCPU","pod":"p2","node":"n1","severity":"warning"},"startsAt":"2026-01-01T00:00:30Z"}
+	]}`
+	req := httptest.NewRequest(http.MethodPost, "/webhook/alertmanager", strings.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.Equal(t, int32(1), spy.batchCalls.Load(), "V2 webhook must route through V2 AnalyzeBatch pipeline")
+	assert.Equal(t, int32(0), spy.v1Calls.Load(), "V2 webhook must NOT bypass to V1 Analyze")
+
+	var resp map[string]any
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	assert.Equal(t, float64(2), resp["total"])
+	assert.Equal(t, float64(1), resp["analyzed"])
+	groups, ok := resp["groups"].([]any)
+	require.True(t, ok)
+	require.Len(t, groups, 1)
+
+	// Verify handleAnalyzeV2 does not emit noisy WARN log when notifier is disabled.
+	v2Req := httptest.NewRequest(http.MethodPost, "/api/analyze/v2", strings.NewReader(`{"alertname":"HighCPU"}`))
+	v2Req.Header.Set("Content-Type", "application/json")
+	v2Rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(v2Rec, v2Req)
+	require.Equal(t, http.StatusOK, v2Rec.Code)
+
+	for _, entry := range recordedLogs.All() {
+		assert.NotContains(t, entry.Message, "V2 notification failed", "disabled notifier must not emit noisy WARN log")
+	}
+
+	// Verify HTTP server timeout configuration aligns WriteTimeout >= BatchTimeout and sets ReadHeaderTimeout/IdleTimeout.
+	assert.Equal(t, defaultReadHeaderTimeout, srv.config.ReadHeaderTimeout)
+	assert.Equal(t, defaultIdleTimeout, srv.config.IdleTimeout)
+	assert.GreaterOrEqual(t, srv.config.WriteTimeout, srv.config.BatchTimeout)
 }

@@ -34,10 +34,14 @@ type LLMConfig struct {
 	Timeout     time.Duration `mapstructure:"timeout"`
 }
 
-// PrometheusConfig holds Prometheus connection settings.
+// PrometheusConfig holds Prometheus connection and optional auth settings.
 type PrometheusConfig struct {
-	Address string        `mapstructure:"address"`
-	Timeout time.Duration `mapstructure:"timeout"`
+	Address           string            `mapstructure:"address"`
+	Timeout           time.Duration     `mapstructure:"timeout"`
+	BearerToken       string            `mapstructure:"bearer_token"`
+	BasicAuthUser     string            `mapstructure:"basic_auth_user"`
+	BasicAuthPassword string            `mapstructure:"basic_auth_password"`
+	Headers           map[string]string `mapstructure:"headers"`
 }
 
 // KubernetesConfig holds Kubernetes client settings.
@@ -70,8 +74,9 @@ type ServerConfig struct {
 
 // AnalysisConfig holds analysis-related settings.
 type AnalysisConfig struct {
-	MaxTokens    int    `mapstructure:"max_tokens"`
-	SystemPrompt string `mapstructure:"system_prompt"`
+	MaxTokens      int    `mapstructure:"max_tokens"`
+	MaxConcurrency int    `mapstructure:"max_concurrency"`
+	SystemPrompt   string `mapstructure:"system_prompt"`
 }
 
 // RunbookConfig holds runbook directory settings.
@@ -104,14 +109,17 @@ type AggregatorConfig struct {
 
 // NotificationConfig holds settings for external notification platforms.
 type NotificationConfig struct {
-	Enabled   bool             `mapstructure:"enabled"`
-	Platforms []PlatformConfig `mapstructure:"platforms"`
+	Enabled       bool             `mapstructure:"enabled"`
+	MinSeverity   string           `mapstructure:"min_severity"`
+	DedupCooldown time.Duration    `mapstructure:"dedup_cooldown"`
+	Platforms     []PlatformConfig `mapstructure:"platforms"`
 }
 
 // PlatformConfig holds settings for a single notification platform.
 type PlatformConfig struct {
 	Type       string        `mapstructure:"type"` // "feishu", "slack", or "dingtalk"
 	WebhookURL string        `mapstructure:"webhook_url"`
+	Secret     string        `mapstructure:"secret"`
 	Enabled    bool          `mapstructure:"enabled"`
 	Timeout    time.Duration `mapstructure:"timeout"`
 }
@@ -128,6 +136,10 @@ func setDefaults(v *viper.Viper) {
 	// Prometheus defaults
 	v.SetDefault("prometheus.address", "http://localhost:9090")
 	v.SetDefault("prometheus.timeout", 30*time.Second)
+	v.SetDefault("prometheus.bearer_token", "")
+	v.SetDefault("prometheus.basic_auth_user", "")
+	v.SetDefault("prometheus.basic_auth_password", "")
+	v.SetDefault("prometheus.headers", map[string]string{})
 
 	// Kubernetes defaults (mock disabled by default to avoid synthetic healthy data)
 	v.SetDefault("kubernetes.kubeconfig", "")
@@ -145,6 +157,7 @@ func setDefaults(v *viper.Viper) {
 
 	// Analysis defaults
 	v.SetDefault("analysis.max_tokens", 4096)
+	v.SetDefault("analysis.max_concurrency", 5)
 	v.SetDefault("analysis.system_prompt", "")
 
 	// Runbook defaults
@@ -169,6 +182,8 @@ func setDefaults(v *viper.Viper) {
 
 	// Notification defaults (disabled by default)
 	v.SetDefault("notification.enabled", false)
+	v.SetDefault("notification.min_severity", "")
+	v.SetDefault("notification.dedup_cooldown", 0)
 	v.SetDefault("notification.platforms", []PlatformConfig{})
 }
 
@@ -259,6 +274,9 @@ func (c *Config) Validate() error {
 	if c.Analysis.MaxTokens <= 0 {
 		return fmt.Errorf("analysis.max_tokens must be positive, got %d", c.Analysis.MaxTokens)
 	}
+	if c.Analysis.MaxConcurrency < 0 {
+		return fmt.Errorf("analysis.max_concurrency must be non-negative, got %d", c.Analysis.MaxConcurrency)
+	}
 
 	// RAG validation
 	if c.RAG.CacheTTL <= 0 {
@@ -293,6 +311,14 @@ func (c *Config) Validate() error {
 	}
 
 	// Notification validation
+	switch strings.ToLower(strings.TrimSpace(c.Notification.MinSeverity)) {
+	case "", "info", "warning", "critical":
+	default:
+		return fmt.Errorf("notification.min_severity must be '', 'info', 'warning', or 'critical', got %q", c.Notification.MinSeverity)
+	}
+	if c.Notification.DedupCooldown < 0 {
+		return fmt.Errorf("notification.dedup_cooldown must be non-negative, got %s", c.Notification.DedupCooldown)
+	}
 	for i, p := range c.Notification.Platforms {
 		switch p.Type {
 		case "feishu", "slack", "dingtalk":
@@ -341,6 +367,7 @@ func (c *Config) ToNotifierConfigs() []notifier.Config {
 		configs = append(configs, notifier.Config{
 			WebhookURL: p.WebhookURL,
 			Platform:   p.Type,
+			Secret:     p.Secret,
 			Enabled:    p.Enabled,
 			Timeout:    p.Timeout,
 		})

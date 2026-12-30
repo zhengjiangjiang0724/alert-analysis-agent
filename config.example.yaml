@@ -22,6 +22,13 @@ prometheus:
   address: "http://localhost:9090"
   # 单次查询超时时间
   timeout: "30s"
+  # 可选：Bearer Token 鉴权（留空表示不启用）
+  bearer_token: ""
+  # 可选：Basic Auth 用户名与密码（留空表示不启用）
+  basic_auth_user: ""
+  basic_auth_password: ""
+  # 可选：附加 HTTP 请求头（例如多租户 X-Scope-OrgID）
+  headers: {}
 
 # Kubernetes 集成配置
 kubernetes:
@@ -39,12 +46,13 @@ server:
   addr: ":8080"
   # Alertmanager Webhook 接收路径
   webhook_path: "/webhook/alertmanager"
-  # HTTP 请求读写与单次分析超时时间
+  # HTTP 请求读写与单次分析超时时间（批量分析 WriteTimeout 会自动向上对齐避免提前截断）
   timeout: "60s"
 
   # /api/* 接口鉴权配置（默认 enabled: true，fail-closed）
   # 客户端可通过 Authorization: Bearer <api_key> 或 X-API-Key: <api_key> 传递密钥。
-  # 注意：/health 探针始终免鉴权；若 enabled 为 true 但 api_key 为空，服务将拒绝启动并 fail-closed。
+  # 注意：/health 与 /metrics（Prometheus 抓取端点）免鉴权，生产环境应通过 NetworkPolicy/Ingress 限制 /metrics 访问。
+  # 若 enabled 为 true 但 api_key 为空，服务将拒绝启动并 fail-closed。
   # 仅限本地调试时可显式设置 enabled: false（启动时会打印警告日志）。
   auth:
     enabled: true
@@ -63,6 +71,8 @@ server:
 analysis:
   # 模型单次生成的最大 Token 数
   max_tokens: 4096
+  # V2 批量/Webhook 聚合组并发分析上限（默认 5）
+  max_concurrency: 5
   # 可选：附加到内置 SRE 分析指令前的自定义系统提示词（留空则仅使用内置指令）
   system_prompt: ""
 
@@ -109,6 +119,10 @@ aggregator:
 notification:
   # 是否启用通知发送
   enabled: false
+  # 可选：最低通知严重性门槛（""、"info"、"warning"、"critical"；留空表示不过滤）
+  min_severity: ""
+  # 可选：同告警指纹去重冷却窗口（例如 "5m"；"0s" 表示不启用去重）
+  dedup_cooldown: "5m"
   # 通知渠道列表，type 支持 "feishu"、"slack"、"dingtalk"
   platforms:
     - type: "slack"
@@ -117,9 +131,13 @@ notification:
       timeout: "10s"
     - type: "feishu"
       webhook_url: "YOUR_FEISHU_WEBHOOK_URL"
+      # 可选：飞书自定义机器人加签密钥（留空表示不加签）
+      secret: ""
       enabled: false
       timeout: "10s"
     - type: "dingtalk"
       webhook_url: "YOUR_DINGTALK_WEBHOOK_URL"
+      # 可选：钉钉自定义机器人加签密钥（留空表示不加签）
+      secret: ""
       enabled: false
       timeout: "10s"
