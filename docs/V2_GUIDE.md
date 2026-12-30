@@ -18,9 +18,11 @@
 4. **多平台通知 (`internal/notifier`)**
    - 支持飞书交互卡片 (`feishu`)、Slack Block Kit (`slack`)、钉钉 Markdown (`dingtalk`) 并行分发。
    - 支持飞书/钉钉自定义机器人 HMAC-SHA256 加签（`secret`）、解析 HTTP 200 响应体中的业务错误码（飞书 `code` / 钉钉 `errcode`）、Outbound SSRF 私有网段校验、最低严重性过滤（`min_severity`）与按指纹去重冷却（`dedup_cooldown`）。
-5. **Kubernetes 工具安全默认 (`internal/tools/kubernetes.go`)**
-   - 真实 `k8s.io/client-go` 集成尚在规划中（未接入）。
-   - `kubernetes.allow_mock` 默认为 `false`，调用 `kubernetes_status` 会返回 `tool unavailable: kubernetes integration not configured`，防止虚假健康状态误导根因判断。
+5. **Kubernetes 只读诊断工具 (`internal/tools/kubernetes.go`)**
+   - 基于真实 `k8s.io/client-go` 实现严格只读（`get`/`list`）的 `pod`、`node`、`event`、`deployment` 状态查询，支持集群内（`in_cluster: true`）与集群外（`kubeconfig` / `KUBECONFIG`）两种认证方式。
+   - **安全与脱敏边界**：采用严格字段白名单，绝不返回容器 `Env`、`EnvFrom`、`Command`、`Args`、`VolumeMounts` 或 `kubectl.kubernetes.io/last-applied-configuration` 注解；通过 `max_items`（默认 `20`）与 64 KiB UTF-8 安全输出截断防止大集群撑爆 LLM 上下文。
+   - **最小权限 RBAC**：仓库提供 [deploy/k8s/rbac-readonly.yaml](../deploy/k8s/rbac-readonly.yaml)，仅授予 core API 组 `pods`/`nodes`/`events` 与 `apps` 组 `deployments` 的 `get`/`list` 权限（不含 `secrets`/`configmaps`/`pods/log`/`pods/exec`/`watch` 及任何写操作）。
+   - **安全默认与快速失败**：默认 `kubernetes.enabled: false`、`kubernetes.allow_mock: false`；开启 `enabled: true` 后若客户端初始化或 API 调用失败将直接报错，绝不静默回退 Mock。
 
 ## 配置与启动
 
@@ -41,9 +43,13 @@ prometheus:
   timeout: "30s"
 
 kubernetes:
-  kubeconfig: ""
-  in_cluster: false
-  allow_mock: false # 真实 client-go 尚未接入，生产务必保持 false
+  enabled: false # 设为 true 启用真实只读 client-go（失败直接报错，绝不静默回退 Mock）
+  kubeconfig: "" # 集群外 kubeconfig 路径（不可与 in_cluster 同时设置）
+  in_cluster: false # 集群内 ServiceAccount 模式（配合 deploy/k8s/rbac-readonly.yaml）
+  namespace: "default"
+  timeout: "10s"
+  max_items: 20
+  allow_mock: false # 仅限本地开发演示，不可与 enabled: true 同时开启；生产务必保持 false
 
 server:
   addr: ":8080"
@@ -385,5 +391,5 @@ clamp_min(sum by (platform) (rate(alert_agent_notifications_total{status=~"sent|
 - **启动报 `unmarshalling config` 未知字段错误**：配置加载已启用 `UnmarshalExact`，请对照 [config.example.yaml](../config.example.yaml) 检查是否存在拼写错误或旧版键名（例如已废弃的 `llm.api_base_url`、`runbooks.directory`、`notifications`）。
 - **请求 `/api/*` 返回 `401 Unauthorized`**：`server.auth.enabled` 默认为 `true`，请检查是否传入 `Authorization: Bearer <api_key>` 或 `X-API-Key: <api_key>`。
 - **`GET /api/sessions/:alert_id` 返回 `503 Service Unavailable`**：确认已在 `config.yaml` 中启用 `session.enabled: true`（或启动时传入 `--enable-session` / `--v2`）。
-- **LLM 提示 `kubernetes_status` 不可用**：属预期安全保护（`kubernetes.allow_mock: false`）。真实 `client-go` 尚未接入前，请勿在生产开启 `allow_mock: true`。
+- **LLM 提示 `kubernetes_status` 不可用**：默认配置下 `kubernetes.enabled` 与 `kubernetes.allow_mock` 均为 `false`。如需启用真实只读集群诊断，请设置 `kubernetes.enabled: true` 并配置 `kubeconfig` 或 `in_cluster: true`（配合 `deploy/k8s/rbac-readonly.yaml`）；生产环境切勿开启 `allow_mock: true`。
 - **飞书/钉钉 HTTP 200 但日志报发送失败**：通知器会解析响应体中的 `code`（飞书）与 `errcode`（钉钉），请检查机器人关键词策略、加签 `secret` 配置或目标域名是否命中内网 SSRF 防护策略。

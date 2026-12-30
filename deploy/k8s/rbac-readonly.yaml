@@ -1,0 +1,60 @@
+# Alert Analysis Agent — 最小权限只读 Kubernetes RBAC 清单
+#
+# 权限边界说明（Least-Privilege Read-Only Boundary）：
+# 1. 仅授予核心排障所需的 4 类资源的只读查询权限（verbs 严格限定为 ["get", "list"]）：
+#    - Core API 组 (""): pods, nodes, events
+#    - Apps API 组 ("apps"): deployments
+# 2. 明确拒绝以下高危资源与操作（均未出现在 rules 中）：
+#    - 禁止读取 secrets、configmaps（避免凭证与敏感配置泄露）
+#    - 禁止访问 pods/log、pods/exec、pods/attach、pods/portforward（避免容器内执行与敏感日志外泄）
+#    - 禁止 watch（避免长连接 ListWatch 放大 API Server 负载）
+#    - 禁止任何写操作（create / update / patch / delete / deletecollection）
+# 3. 命名空间修改方法：
+#    - 如需部署到其他命名空间（例如 monitoring 或 sre-system），请同步修改下方
+#      ServiceAccount.metadata.namespace 与 ClusterRoleBinding.subjects[0].namespace。
+#    - 如仅需单命名空间诊断，可将 ClusterRole / ClusterRoleBinding 替换为 Role / RoleBinding
+#      （注意：nodes 为集群级资源，单命名空间 Role 无法查询节点状态）。
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: alert-analysis-agent
+  # 如需更换部署命名空间，请同步修改 ClusterRoleBinding.subjects[0].namespace
+  namespace: alert-analysis-agent
+  labels:
+    app.kubernetes.io/name: alert-analysis-agent
+    app.kubernetes.io/component: rbac
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: alert-analysis-agent-readonly
+  labels:
+    app.kubernetes.io/name: alert-analysis-agent
+    app.kubernetes.io/component: rbac
+rules:
+  # 仅允许只读 get/list 查询 Pod、Node 与 Event 状态，不含 secrets/configmaps/pods/log/pods/exec/watch
+  - apiGroups: [""]
+    resources: ["pods", "nodes", "events"]
+    verbs: ["get", "list"]
+  # 仅允许只读 get/list 查询 Deployment 滚动发布与副本健康状态
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: alert-analysis-agent-readonly
+  labels:
+    app.kubernetes.io/name: alert-analysis-agent
+    app.kubernetes.io/component: rbac
+subjects:
+  - kind: ServiceAccount
+    name: alert-analysis-agent
+    # 如需更换部署命名空间，请与上方 ServiceAccount.metadata.namespace 保持一致
+    namespace: alert-analysis-agent
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: alert-analysis-agent-readonly

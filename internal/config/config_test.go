@@ -20,6 +20,11 @@ func TestLoad_ExampleConfigValidatesCleanly(t *testing.T) {
 	assert.Equal(t, "gpt-4", cfg.LLM.Model)
 	assert.Equal(t, "https://api.openai.com/v1", cfg.LLM.BaseURL)
 	assert.Equal(t, 60*time.Second, cfg.LLM.Timeout)
+	assert.False(t, cfg.Kubernetes.Enabled, "kubernetes.enabled must default to false")
+	assert.False(t, cfg.Kubernetes.InCluster)
+	assert.Equal(t, "default", cfg.Kubernetes.Namespace)
+	assert.Equal(t, 10*time.Second, cfg.Kubernetes.Timeout)
+	assert.Equal(t, 20, cfg.Kubernetes.MaxItems)
 	assert.False(t, cfg.Kubernetes.AllowMock, "kubernetes.allow_mock must default to false")
 	assert.True(t, cfg.Server.Auth.Enabled)
 	assert.NotEmpty(t, cfg.Server.Auth.APIKey)
@@ -150,6 +155,11 @@ func TestValidate_InvalidTimeoutsAndEnums(t *testing.T) {
 				Address: "http://localhost:9090",
 				Timeout: 10 * time.Second,
 			},
+			Kubernetes: KubernetesConfig{
+				Namespace: "default",
+				Timeout:   10 * time.Second,
+				MaxItems:  20,
+			},
 			Server: ServerConfig{
 				Addr:        ":8080",
 				WebhookPath: "/webhook/alertmanager",
@@ -242,6 +252,37 @@ func TestValidate_InvalidTimeoutsAndEnums(t *testing.T) {
 			name:   "negative notification dedup_cooldown",
 			mutate: func(c *Config) { c.Notification.DedupCooldown = -time.Second },
 			substr: "notification.dedup_cooldown",
+		},
+		{
+			name:   "non-positive kubernetes timeout",
+			mutate: func(c *Config) { c.Kubernetes.Timeout = 0 },
+			substr: "kubernetes.timeout",
+		},
+		{
+			name:   "non-positive kubernetes max_items",
+			mutate: func(c *Config) { c.Kubernetes.MaxItems = 0 },
+			substr: "kubernetes.max_items",
+		},
+		{
+			name: "kubernetes in_cluster and kubeconfig both set",
+			mutate: func(c *Config) {
+				c.Kubernetes.InCluster = true
+				c.Kubernetes.Kubeconfig = "/path/to/kubeconfig"
+			},
+			substr: "kubernetes.in_cluster",
+		},
+		{
+			name: "kubernetes enabled and allow_mock both true",
+			mutate: func(c *Config) {
+				c.Kubernetes.Enabled = true
+				c.Kubernetes.AllowMock = true
+			},
+			substr: "kubernetes.enabled",
+		},
+		{
+			name:   "invalid kubernetes namespace",
+			mutate: func(c *Config) { c.Kubernetes.Namespace = "Invalid_Namespace" },
+			substr: "kubernetes.namespace",
 		},
 	}
 

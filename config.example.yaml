@@ -30,14 +30,22 @@ prometheus:
   # 可选：附加 HTTP 请求头（例如多租户 X-Scope-OrgID）
   headers: {}
 
-# Kubernetes 集成配置
+# Kubernetes 只读诊断集成配置（基于 k8s.io/client-go，严格仅执行 get/list）
 kubernetes:
-  # kubeconfig 文件路径（集群外访问时使用）
+  # 是否启用真实只读 Kubernetes 客户端（默认 false；启用后若初始化失败将直接报错，绝不静默回退 Mock）
+  enabled: false
+  # kubeconfig 文件路径（集群外访问时使用；留空则按 KUBECONFIG 环境变量或 ~/.kube/config 加载，不可与 in_cluster 同时设置）
   kubeconfig: ""
-  # 是否使用集群内 ServiceAccount 配置
+  # 是否使用集群内 ServiceAccount 配置（配合 deploy/k8s/rbac-readonly.yaml 最小权限只读 RBAC）
   in_cluster: false
+  # 查询未指定 namespace 时的默认命名空间
+  namespace: "default"
+  # 单次 Kubernetes API 只读调用超时时间
+  timeout: "10s"
+  # 列表查询返回的最大条目上限（配合 64 KiB 输出截断保护 LLM 上下文）
+  max_items: 20
   # 安全开关：默认禁用内置 Mock kubernetes_status 工具，防止虚假健康状态误导生产根因分析。
-  # 仅限本地开发演示时显式设为 true；生产环境务必保持 false。
+  # 仅限本地开发演示时显式设为 true（且不可与 enabled: true 同时开启）；生产环境务必保持 false。
   allow_mock: false
 
 # HTTP 服务与安全基线配置

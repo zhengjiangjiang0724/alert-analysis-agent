@@ -15,6 +15,7 @@ import (
 	"github.com/cloudwego/eino/schema"
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
+	"k8s.io/client-go/kubernetes"
 
 	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/aggregator"
 	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/config"
@@ -117,6 +118,7 @@ type V2Config struct {
 	MaxConcurrency            int
 	MaxHistoryMessages        int
 	MaxHistoryChars           int
+	KubernetesClient          kubernetes.Interface
 }
 
 // ToV2Config converts a config.Config to a V2Config for use with NewV2Analyzer.
@@ -204,7 +206,7 @@ func NewV2Analyzer(cfg *config.Config, logger *zap.Logger, v2cfg V2Config) (V2An
 		return nil, fmt.Errorf("failed to create chat model: %w", err)
 	}
 
-	baseTools, err := buildBaseTools(cfg, logger)
+	baseTools, err := buildBaseToolsWithClient(cfg, logger, v2cfg.KubernetesClient)
 	if err != nil {
 		return nil, err
 	}
@@ -240,7 +242,7 @@ func NewV2AnalyzerWithModel(
 
 	if baseTools == nil {
 		var err error
-		baseTools, err = buildBaseTools(cfg, logger)
+		baseTools, err = buildBaseToolsWithClient(cfg, logger, v2cfg.KubernetesClient)
 		if err != nil {
 			return nil, err
 		}

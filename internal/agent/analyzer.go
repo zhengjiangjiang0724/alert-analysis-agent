@@ -17,6 +17,7 @@ import (
 	"github.com/cloudwego/eino/compose"
 	"github.com/cloudwego/eino/schema"
 	"go.uber.org/zap"
+	"k8s.io/client-go/kubernetes"
 
 	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/config"
 	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/metrics"
@@ -110,15 +111,37 @@ const analysisInstruction = `你是一个专业的SRE告警分析智能体。你
 
 请确保输出有效的 JSON，不要包含多余的解释文本。`
 
+// AnalyzerOption customizes AlertAnalyzer construction for dependency injection.
+type AnalyzerOption func(*analyzerOptions)
+
+type analyzerOptions struct {
+	k8sClient kubernetes.Interface
+}
+
+// WithKubernetesClient injects a pre-built kubernetes.Interface (real Clientset
+// or fake.NewClientset in tests) into the kubernetes_status tool.
+func WithKubernetesClient(client kubernetes.Interface) AnalyzerOption {
+	return func(o *analyzerOptions) {
+		o.k8sClient = client
+	}
+}
+
 // NewAlertAnalyzer creates a new AlertAnalyzer instance with the given configuration.
 // It initializes the LLM chat model, registers configured analysis tools, and sets up
 // the ADK agent and runner.
-func NewAlertAnalyzer(cfg *config.Config, logger *zap.Logger) (Analyzer, error) {
+func NewAlertAnalyzer(cfg *config.Config, logger *zap.Logger, opts ...AnalyzerOption) (Analyzer, error) {
 	if cfg == nil {
 		return nil, fmt.Errorf("config must not be nil")
 	}
 	if logger == nil {
 		return nil, fmt.Errorf("logger must not be nil")
+	}
+
+	var options analyzerOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&options)
+		}
 	}
 
 	logger.Info("initializing alert analyzer",
@@ -132,7 +155,7 @@ func NewAlertAnalyzer(cfg *config.Config, logger *zap.Logger) (Analyzer, error) 
 		return nil, fmt.Errorf("failed to create chat model: %w", err)
 	}
 
-	baseTools, err := buildBaseTools(cfg, logger)
+	baseTools, err := buildBaseToolsWithClient(cfg, logger, options.k8sClient)
 	if err != nil {
 		return nil, err
 	}
@@ -231,6 +254,23 @@ func buildChatModel(ctx context.Context, cfg *config.Config) (einomodel.ToolCall
 // injection. The mock kubernetes_status tool is disabled by default so real
 // incidents are never poisoned with synthetic healthy responses.
 func buildBaseTools(cfg *config.Config, logger *zap.Logger) ([]tool.BaseTool, error) {
+	return buildBaseToolsWithClient(cfg, logger, nil)
+}
+
+func toToolsKubernetesConfig(kcfg config.KubernetesConfig, client kubernetes.Interface) tools.KubernetesConfig {
+	return tools.KubernetesConfig{
+		Enabled:    kcfg.Enabled,
+		Kubeconfig: kcfg.Kubeconfig,
+		InCluster:  kcfg.InCluster,
+		Namespace:  kcfg.Namespace,
+		Timeout:    kcfg.Timeout,
+		MaxItems:   kcfg.MaxItems,
+		AllowMock:  kcfg.AllowMock,
+		Client:     client,
+	}
+}
+
+func buildBaseToolsWithClient(cfg *config.Config, logger *zap.Logger, k8sClient kubernetes.Interface) ([]tool.BaseTool, error) {
 	promTool, err := tools.NewPrometheusQueryToolWithConfig(tools.PrometheusConfig{
 		Address:           cfg.Prometheus.Address,
 		Timeout:           cfg.Prometheus.Timeout,
@@ -252,19 +292,41 @@ func buildBaseTools(cfg *config.Config, logger *zap.Logger) ([]tool.BaseTool, er
 
 	allTools := []tool.BaseTool{promTool, runbookTool}
 
-	if cfg.Kubernetes.AllowMock {
-		logger.Warn("registering mock kubernetes_status tool because kubernetes.allow_mock=true; do not enable in production")
-		k8sTool, err := tools.NewKubernetesQueryToolWithConfig(tools.KubernetesConfig{
-			Kubeconfig: cfg.Kubernetes.Kubeconfig,
-			InCluster:  cfg.Kubernetes.InCluster,
-			AllowMock:  true,
-		})
+	if cfg.Kubernetes.Enabled && cfg.Kubernetes.AllowMock {
+		return nil, fmt.Errorf("ambiguous kubernetes config: kubernetes.enabled and kubernetes.allow_mock cannot both be true")
+	}
+
+	switch {
+	case k8sClient != nil:
+		k8sTool, err := tools.NewKubernetesQueryToolWithClient(k8sClient, toToolsKubernetesConfig(cfg.Kubernetes, k8sClient))
 		if err != nil {
 			return nil, fmt.Errorf("failed to create kubernetes query tool: %w", err)
 		}
 		allTools = append(allTools, k8sTool)
-	} else {
-		logger.Info("kubernetes_status tool disabled (kubernetes.allow_mock is false and real client-go is not configured)")
+		logger.Info("registered read-only kubernetes_status tool with injected client",
+			zap.String("default_namespace", cfg.Kubernetes.Namespace),
+			zap.Int("max_items", cfg.Kubernetes.MaxItems),
+		)
+	case cfg.Kubernetes.Enabled:
+		k8sTool, err := tools.NewKubernetesQueryToolWithConfig(toToolsKubernetesConfig(cfg.Kubernetes, nil))
+		if err != nil {
+			return nil, fmt.Errorf("failed to initialize kubernetes_status tool: %w", err)
+		}
+		allTools = append(allTools, k8sTool)
+		logger.Info("registered read-only kubernetes_status tool",
+			zap.Bool("in_cluster", cfg.Kubernetes.InCluster),
+			zap.String("default_namespace", cfg.Kubernetes.Namespace),
+			zap.Int("max_items", cfg.Kubernetes.MaxItems),
+		)
+	case cfg.Kubernetes.AllowMock:
+		logger.Warn("registering mock kubernetes_status tool because kubernetes.allow_mock=true; do not enable in production")
+		k8sTool, err := tools.NewKubernetesQueryToolWithConfig(toToolsKubernetesConfig(cfg.Kubernetes, nil))
+		if err != nil {
+			return nil, fmt.Errorf("failed to create kubernetes query tool: %w", err)
+		}
+		allTools = append(allTools, k8sTool)
+	default:
+		logger.Info("kubernetes_status tool disabled (kubernetes.enabled is false and kubernetes.allow_mock is false)")
 	}
 
 	logger.Info("registered analysis tools",
