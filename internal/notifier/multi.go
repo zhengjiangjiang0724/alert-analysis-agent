@@ -2,14 +2,13 @@ package notifier
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 	"sync"
 
 	"go.uber.org/zap"
 
-	"github.com/sre/alert-analysis-agent/internal/model"
+	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/model"
 )
 
 // MultiNotifier fans out notifications to multiple Notifier implementations in parallel.
@@ -106,6 +105,3 @@ func (m *MultiNotifier) Len() int {
 
 // Ensure MultiNotifier implements Notifier.
 var _ Notifier = (*MultiNotifier)(nil)
-
-// ErrNotifierFailed is returned when one or more notifiers in a MultiNotifier fail.
-var ErrNotifierFailed = errors.New("notifier send failed")

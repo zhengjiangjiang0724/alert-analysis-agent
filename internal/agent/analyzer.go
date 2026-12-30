@@ -18,10 +18,10 @@ import (
 	"github.com/cloudwego/eino/schema"
 	"go.uber.org/zap"
 
-	"github.com/sre/alert-analysis-agent/internal/config"
-	"github.com/sre/alert-analysis-agent/internal/metrics"
-	"github.com/sre/alert-analysis-agent/internal/model"
-	"github.com/sre/alert-analysis-agent/internal/tools"
+	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/config"
+	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/metrics"
+	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/model"
+	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/tools"
 )
 
 const (

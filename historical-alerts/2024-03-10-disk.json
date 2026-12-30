@@ -13,14 +13,14 @@
   "annotations": {
     "summary": "Disk space running low on prometheus-0",
     "description": "Disk usage on prometheus-0 has exceeded 85% (currently at 91%). At current rate, disk will be full within 24 hours.",
-    "runbook_url": "https://wiki.internal/runbooks/disk-space",
+    "runbook_url": "https://wiki.example.com/runbooks/disk-space",
     "root_cause": "log rotation misconfigured - logrotate was not running due to corrupted cron entry, causing logs to grow unbounded",
     "resolution": "Fixed logrotate cron configuration, manually rotated oversized logs, added disk usage alerting at 75% threshold."
   },
   "startsAt": "2024-03-10T08:00:00Z",
   "endsAt": "2024-03-10T10:00:00Z",
   "fingerprint": "c3d4e5f6a7b8",
-  "generatorURL": "http://prometheus.internal:9090/graph?g0.expr=node_filesystem_avail_bytes",
+  "generatorURL": "https://prometheus.example.com/graph?g0.expr=node_filesystem_avail_bytes",
   "namespace": "monitoring",
   "pod": "prometheus-0",
   "node": "monitoring-node-01"

@@ -17,7 +17,7 @@ import (
 
 	"go.uber.org/zap"
 
-	"github.com/sre/alert-analysis-agent/internal/metrics"
+	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/metrics"
 )
 
 // defaultCacheTTL is the duration for which loaded documents remain valid

@@ -13,13 +13,13 @@
   "annotations": {
     "summary": "High memory usage detected on user-service pod",
     "description": "Memory usage on pod user-service-3a7f2b-k8m1q has exceeded 80% of its limit (1.6Gi of 2Gi used). Monitor for potential OOMKill.",
-    "runbook_url": "https://wiki.internal/runbooks/high-memory",
-    "dashboard_url": "https://grafana.internal/d/memory-overview"
+    "runbook_url": "https://wiki.example.com/runbooks/high-memory",
+    "dashboard_url": "https://grafana.example.com/d/memory-overview"
   },
   "startsAt": "2024-03-15T09:45:00Z",
   "endsAt": "0001-01-01T00:00:00Z",
   "fingerprint": "d4e5f6a7b8c9",
-  "generatorURL": "http://prometheus.internal:9090/graph?g0.expr=container_memory_working_set_bytes",
+  "generatorURL": "https://prometheus.example.com/graph?g0.expr=container_memory_working_set_bytes",
   "namespace": "production",
   "pod": "user-service-3a7f2b-k8m1q",
   "node": "worker-node-02"

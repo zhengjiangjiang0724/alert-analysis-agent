@@ -1,508 +1,389 @@
-# Alert Analysis Agent V2 — 增强版告警分析智能体
+# Alert Analysis Agent V2 使用与 API 契约指南
 
-> 基于 Eino ADK 的 SRE 告警分析 Agent V2，支持 RAG 增强、告警风暴识别、多轮对话和通知集成
+> 基于 CloudWeGo Eino ADK 的告警分析智能体 V2 文档。本文所有配置字段、HTTP 路由、JSON 响应结构、并发模型与监控指标均严格对齐当前代码实现。
 
-## V2 新增功能
+## V2 核心模块
 
-### 1. **RAG 增强 (Retrieval-Augmented Generation)**
-- 检索历史告警和故障案例，参考过去的根因分析和处置方案
-- 支持本地文件存储（JSON 告警 + Markdown 案例）
-- 关键词匹配 + 元数据相似度评分
-- TTL 缓存避免重复读取
+1. **中英文 RAG 检索 (`internal/rag`)**
+   - 扫描本地 JSON 历史告警与 Markdown 故障案例/运维手册目录（默认 `./historical-alerts`、`./incident-cases`、`./runbooks`）。
+   - 采用 Unicode/CJK 感知分词 + BM25 评分与元数据加权，支持中文查询（例如 `"内存泄漏 频繁触发 GC"`）与英文术语混合召回。
+   - 片段预览采用 UTF-8 rune 安全截断，内置 TTL 索引缓存（默认 `5m`）。
+2. **告警风暴聚合 (`internal/aggregator`)**
+   - 跨请求滑动窗口指纹去重 + 分层拓扑聚合（`same_pod`、`same_node`、`same_namespace`、`cascade`）。
+   - 当同组告警数达到 `aggregator.min_alerts_for_escalation`（默认 `3`）时自动将分组严重度升级为 `critical`。
+   - 批量分析时将完整 `AlertGroup` 风暴摘要（模式、告警总数、时间跨度、受影响对象与样本明细）注入 Prompt，由 `errgroup` 有界并发池（`analysis.max_concurrency`，默认 `5`）并发执行。
+3. **多轮对话会话 (`internal/session`)**
+   - 支持 `memory`（内存 + 定时清理 goroutine，停机优雅 `Close()`）与 `file`（原子写 + `index.json` 索引 + 严格 `session_id` 白名单防路径穿越）两种存储。
+   - 发送至 LLM 前对长会话历史执行滑动窗口裁剪，保留初始上下文与近期对话，避免触顶模型 Context Window。
+4. **多平台通知 (`internal/notifier`)**
+   - 支持飞书交互卡片 (`feishu`)、Slack Block Kit (`slack`)、钉钉 Markdown (`dingtalk`) 并行分发。
+   - 支持飞书/钉钉自定义机器人 HMAC-SHA256 加签（`secret`）、解析 HTTP 200 响应体中的业务错误码（飞书 `code` / 钉钉 `errcode`）、Outbound SSRF 私有网段校验、最低严重性过滤（`min_severity`）与按指纹去重冷却（`dedup_cooldown`）。
+5. **Kubernetes 工具安全默认 (`internal/tools/kubernetes.go`)**
+   - 真实 `k8s.io/client-go` 集成尚在规划中（未接入）。
+   - `kubernetes.allow_mock` 默认为 `false`，调用 `kubernetes_status` 会返回 `tool unavailable: kubernetes integration not configured`，防止虚假健康状态误导根因判断。
 
-### 2. **告警风暴识别 (Alert Aggregation)**
-- 滑动窗口聚合相关告警（默认 5 分钟窗口）
-- 指纹去重，减少重复告警
-- 模式识别：`same_pod` / `same_namespace` / `same_node` / `cascade`
-- 自动升级严重性（3+ 告警 → critical）
+## 配置与启动
 
-### 3. **多轮对话 (Multi-turn Conversation)**
-- Session 管理，支持追问深入分析
-- 内存存储（MVP）或文件存储（生产）
-- TTL 自动过期（默认 24 小时）
-- 完整对话历史传递给 LLM
+### 1. YAML 严格配置（单一事实来源）
 
-### 4. **通知集成 (Notification)**
-- 飞书/Lark 交互卡片
-- Slack Block Kit 消息
-- 钉钉 Markdown 消息
-- 多平台并行推送，部分失败不影响其他
-- 3 次重试 + 指数退避
-
-## 架构设计
-
-```
-                    ┌─────────────────────────────────────┐
-                    │       Alert Analysis Agent V2        │
-                    └─────────────────────────────────────┘
-                                      │
-        ┌─────────────────────────────┼─────────────────────────────┐
-        │                             │                             │
-        ▼                             ▼                             ▼
-┌───────────────┐          ┌──────────────────┐          ┌─────────────────┐
-│   V1 Analyzer │          │  V2 Enhancements │          │   Notification  │
-│  (Eino ADK)   │          │                  │          │                 │
-├───────────────┤          ├──────────────────┤          ├─────────────────┤
-│ • Prometheus  │          │ • RAG Retriever  │          │ • Feishu Card   │
-│ • Kubernetes  │          │ • Aggregator     │          │ • Slack Blocks  │
-│ • Runbook     │          │ • Session Store  │          │ • DingTalk MD   │
-│ • ReAct Loop  │          │ • V2 Runner      │          │ • Multi-notify  │
-└───────────────┘          └──────────────────┘          └─────────────────┘
-```
-
-## 快速开始
-
-### 1. 配置 V2 功能
+完整配置模板见根目录 [config.example.yaml](../config.example.yaml)。加载器使用 `viper.UnmarshalExact`（任何未知键名都会立即报错退出）并执行 `Config.Validate()` 强校验：
 
 ```yaml
-# config.yaml
-server:
-  addr: ":8080"
-  timeout: 45s
-
 llm:
-  api_key: "sk-your-key"
+  api_key: "sk-your-api-key-here"
   base_url: "https://api.openai.com/v1"
-  model: "gpt-4o"
+  model: "gpt-4"
   temperature: 0.3
+  timeout: "60s"
 
 prometheus:
-  address: "http://prometheus:9090"
+  address: "http://localhost:9090"
+  timeout: "30s"
 
-# V2: RAG 增强
+kubernetes:
+  kubeconfig: ""
+  in_cluster: false
+  allow_mock: false # 真实 client-go 尚未接入，生产务必保持 false
+
+server:
+  addr: ":8080"
+  webhook_path: "/webhook/alertmanager"
+  timeout: "60s"
+  auth:
+    enabled: true
+    api_key: "replace-with-your-api-key"
+  webhook_auth:
+    enabled: true
+    shared_secret: "replace-with-your-webhook-secret"
+
+analysis:
+  max_tokens: 4096
+  max_concurrency: 5 # AnalyzeBatch 的 errgroup 并发上限
+  system_prompt: ""
+
+runbook:
+  dir: "./runbooks"
+
 rag:
   enabled: true
   directories:
-    - ./historical-alerts
-    - ./incident-cases
-  cache_ttl: 5m
+    - "./historical-alerts"
+    - "./incident-cases"
+    - "./runbooks"
+  cache_ttl: "5m"
 
-# V2: 多轮对话
 session:
   enabled: true
-  store: file  # memory 或 file
-  directory: ./sessions
-  ttl: 24h
-  max_sessions: 1000
+  store: "file" # "memory" 或 "file"
+  directory: "./sessions"
+  ttl: "30m"
+  max_sessions: 100
 
-# V2: 告警聚合
 aggregator:
   enabled: true
-  window_duration: 5m
+  window_duration: "5m"
   min_alerts_for_escalation: 3
 
-# V2: 通知集成
 notification:
   enabled: true
+  min_severity: "warning" # "", "info", "warning", "critical"
+  dedup_cooldown: "5m"
   platforms:
-    - type: feishu
+    - type: "feishu"
       webhook_url: "YOUR_FEISHU_WEBHOOK_URL"
+      secret: ""
       enabled: true
-      timeout: 10s
-    - type: slack
-      webhook_url: "https://hooks.slack.com/services/xxx"
-      enabled: true
-      timeout: 10s
-    - type: dingtalk
-      webhook_url: "YOUR_DINGTALK_WEBHOOK_URL"
-      enabled: true
-      timeout: 10s
+      timeout: "10s"
 ```
 
-### 2. 启动 V2 服务
+所有配置项均可通过 `ALERT_AGENT_` 前缀环境变量覆盖（点号替换为下划线），例如：
 
 ```bash
-# 构建
+export ALERT_AGENT_LLM_API_KEY="sk-..."
+export ALERT_AGENT_SERVER_AUTH_API_KEY="my-api-key"
+export ALERT_AGENT_SERVER_WEBHOOK_AUTH_SHARED_SECRET="my-webhook-secret"
+```
+
+### 2. 启动与 CLI 覆盖行为
+
+`cmd/alert-agent/main.go` 的 V2 启动规则如下：
+- **自动启用**：当 YAML 中 `rag.enabled`、`session.enabled`、`aggregator.enabled`、`notification.enabled` 任意一项为 `true`，或命令行传入 `--v2` / 任意 V2 flag 时，自动进入 V2 模式。
+- **配置合并**：先通过 `agent.ToV2Config(cfg)` 加载完整 YAML V2 配置作为基线，仅对用户显式传入的 flags（`cmd.Flags().Changed(...)`）执行局部覆盖。
+- **`--v2` 语义**：在保留 YAML 中目录、存储类型、窗口与通知器设置的前提下，若未显式关闭，则开启 `EnableSession` 与 `EnableAggregator`。
+
+```bash
 make build
 
-# 启动 V2（自动检测配置）
+# 直接按 config.yaml 启动（YAML 中任一 V2 开关为 true 即自动启用 V2）
 ./bin/alert-agent serve -c config.yaml
 
-# 或者显式启用 V2
-./bin/alert-agent serve -c config.yaml --v2
-
-# 使用命令行参数覆盖配置
+# 显式传入 CLI flag 局部覆盖 YAML 配置
 ./bin/alert-agent serve -c config.yaml \
   --v2 \
   --rag-dirs "./historical-alerts,./incident-cases" \
   --enable-session \
   --enable-aggregator \
   --aggregator-window 10m \
-  --notifier "feishu:YOUR_FEISHU_URL,slack:YOUR_SLACK_URL"
+  --notifier "feishu:YOUR_FEISHU_WEBHOOK_URL,slack:YOUR_SLACK_WEBHOOK_URL"
 ```
 
-### 3. 使用 V2 API
+## HTTP API 契约
 
-#### 3.1 RAG 增强分析
+> 以下示例通过环境变量 `API_KEY`（对应 `server.auth.api_key`）与 `WEBHOOK_SECRET`（对应 `server.webhook_auth.shared_secret`）传递凭据，避免将密钥明文写入命令历史。所有错误响应均脱敏并附带 `request_id`，不会泄露内部错误堆栈。
+
+### 1. Alertmanager Webhook (`POST /webhook/alertmanager`)
+
+V2 模式下自动路由至 `AnalyzeBatch`（聚合 + RAG + 通知）；支持 `Authorization: Bearer <shared_secret>` 或 `X-Signature-256: sha256=<hex>` 验签。
+
+```bash
+curl -X POST http://localhost:8080/webhook/alertmanager \
+  -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer ${WEBHOOK_SECRET}" \
+  -d @examples/sample-alertmanager-webhook.json
+```
+
+**响应结构（V2 模式）：**
+
+```json
+{
+  "results": [
+    {
+      "alert": { "alertname": "HighMemoryUsage", "severity": "warning", "...": "..." },
+      "severityAssessment": "warning - 内存使用率超过 80% 阈值",
+      "rootCauseHypothesis": "可能存在缓存或连接未释放导致的内存持续增长",
+      "relatedMetrics": ["container_memory_working_set_bytes"],
+      "suggestedActions": ["采集堆内存 Profile 检查对象分配"],
+      "confidenceScore": 0.85,
+      "analysisTime": "2026-01-15T10:45:00Z",
+      "rawLLMOutput": "{...}"
+    }
+  ],
+  "groups": [
+    {
+      "group_id": "grp_...",
+      "pattern": "none",
+      "severity": "warning",
+      "count": 1,
+      "start_time": "2024-03-15T09:45:00Z",
+      "end_time": "2024-03-15T09:45:00Z"
+    }
+  ],
+  "errors": null,
+  "total": 1,
+  "analyzed": 1,
+  "request_id": "9f2a..."
+}
+```
+
+### 2. RAG 增强单条分析 (`POST /api/analyze/v2`)
+
+接收单个 `model.Alert` JSON（例如 `examples/sample-alert.json`），返回 `model.AnalysisResult`；历史案例由 Agent 调用 `search_historical_cases` 工具后融入根因与处置建议（响应体按 `model.AnalysisResult` 结构输出，不包含额外的 `historicalCases` 顶层字段）。
 
 ```bash
 curl -X POST http://localhost:8080/api/analyze/v2 \
   -H 'Content-Type: application/json' \
-  -d '{
-    "alertname": "HighCPUUsage",
-    "severity": "critical",
-    "namespace": "production",
-    "pod": "api-server-7d8f9c-x2k4p",
-    "annotations": {
-      "summary": "CPU usage above 95%",
-      "description": "Pod has been using 95%+ CPU for 10 minutes"
-    }
-  }'
+  -H "Authorization: Bearer ${API_KEY}" \
+  -d @examples/sample-alert.json
 ```
 
-**响应示例：**
+**响应示例 (`model.AnalysisResult`)：**
+
 ```json
 {
-  "alert": { ... },
-  "severityAssessment": "严重告警：CPU 持续高负载影响服务可用性",
-  "rootCauseHypothesis": "根据历史案例 CASE-2024-001，相似问题由内存泄漏导致 GC 频繁触发",
+  "alert": {
+    "alertname": "HighMemoryUsage",
+    "severity": "warning",
+    "status": "firing",
+    "namespace": "production",
+    "pod": "user-service-3a7f2b-k8m1q",
+    "node": "worker-node-02"
+  },
+  "severityAssessment": "中危告警：内存使用率达到 80%，存在 OOMKill 风险",
+  "rootCauseHypothesis": "结合历史案例 CASE-2024-001，可能由未关闭连接或无界缓存导致内存泄漏",
   "relatedMetrics": [
-    "CPU 使用率: 97%",
-    "内存使用率: 89%",
-    "GC 暂停时间 p99: 2.3s"
+    "container_memory_working_set_bytes",
+    "go_gc_duration_seconds"
   ],
   "suggestedActions": [
-    "1. 立即重启 Pod 缓解症状",
-    "2. 检查最近部署的代码变更",
-    "3. 参考历史案例 CASE-2024-001 的修复方案"
+    "1. 检查最近一次发布变更与连接池配置",
+    "2. 通过 pprof 采集堆内存快照定位泄漏对象",
+    "3. 必要时先滚动重启受影响 Pod 缓解风险"
   ],
   "confidenceScore": 0.88,
-  "analysisTime": "2025-01-15T10:45:00Z",
-  "historicalCases": [
-    {
-      "id": "CASE-2024-001",
-      "title": "API Server 内存泄漏导致 CPU 飙升",
-      "similarity": 0.92
-    }
-  ]
+  "analysisTime": "2026-01-15T10:45:00Z",
+  "rawLLMOutput": "{...}"
 }
 ```
 
-#### 3.2 批量分析 + 告警风暴识别
+### 3. 批量分析 + 告警聚合 (`POST /api/analyze/batch`)
+
+**请求体必须为顶层 JSON 数组 `[]model.Alert`**（非 `{"alerts":[...]}` 包装对象），可直接传入 `examples/sample-batch.json`：
 
 ```bash
 curl -X POST http://localhost:8080/api/analyze/batch \
   -H 'Content-Type: application/json' \
-  -d '{
-    "alerts": [
-      {"alertname": "HighCPUUsage", "pod": "api-1", ...},
-      {"alertname": "HighMemoryUsage", "pod": "api-1", ...},
-      {"alertname": "PodRestarting", "pod": "api-1", ...},
-      {"alertname": "HighLatency", "namespace": "production", ...}
-    ]
-  }'
+  -H "Authorization: Bearer ${API_KEY}" \
+  -d @examples/sample-batch.json
 ```
 
 **响应示例：**
+
 ```json
 {
-  "results": [ ... ],
+  "results": [
+    {
+      "alert": { "alertname": "HighCPUUsage", "...": "..." },
+      "severityAssessment": "...",
+      "rootCauseHypothesis": "...",
+      "relatedMetrics": [],
+      "suggestedActions": [],
+      "confidenceScore": 0.86,
+      "analysisTime": "2026-01-15T10:45:00Z",
+      "rawLLMOutput": "{...}"
+    }
+  ],
   "groups": [
     {
-      "group_id": "grp_abc123",
+      "group_id": "grp_...",
       "pattern": "same_pod",
       "severity": "critical",
       "count": 3,
-      "start_time": "2025-01-15T10:30:00Z",
-      "end_time": "2025-01-15T10:35:00Z",
-      "alerts": ["api-1 HighCPUUsage", "api-1 HighMemoryUsage", "api-1 PodRestarting"]
+      "start_time": "2024-03-20T10:00:00Z",
+      "end_time": "2024-03-20T10:15:00Z"
     }
   ],
-  "summary": {
-    "total_alerts": 4,
-    "analyzed_count": 2,
-    "group_count": 1,
-    "reduction_ratio": 0.5
-  }
+  "total": 5,
+  "analyzed": 3,
+  "request_id": "7c1d..."
 }
 ```
 
-#### 3.3 多轮对话
+> 若部分告警组分析失败，响应仍返回 HTTP 200 并附加 `"errors": ["one or more alert group analyses failed"]`；若全部失败则返回 HTTP 500。
+
+### 4. 多轮对话与会话查询 (`POST /api/chat`, `POST /api/chat/:session_id`, `GET /api/sessions/:alert_id`)
 
 ```bash
-# 第一轮：初始分析
+# 第一轮：创建新会话（可选传 alert_id 以便按告警归档查询）
 curl -X POST http://localhost:8080/api/chat \
   -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer ${API_KEY}" \
   -d '{
-    "message": "分析这个告警：HighCPUUsage in pod api-1"
-  }'
-
-# 响应：{"session_id": "sess_xyz789", "result": {...}}
-
-# 第二轮：追问
-curl -X POST http://localhost:8080/api/chat/sess_xyz789 \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "message": "请详细解释为什么 GC 会导致 CPU 升高？"
-  }'
-
-# 第三轮：继续深入
-curl -X POST http://localhost:8080/api/chat/sess_xyz789 \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "message": "如何预防这类问题再次发生？"
+    "alert_id": "alert-highcpu-001",
+    "message": "分析 production 命名空间 api-server Pod 的 HighCPUUsage 告警"
   }'
 ```
 
-#### 3.4 CLI 多轮对话
+**响应示例 (`ChatResponse` + `request_id`)：**
 
-```bash
-# 开始新对话
-echo "分析 HighCPUUsage 告警" | ./bin/alert-agent chat
-# 输出：Session ID: sess_abc123
-#       Agent: 根据分析...
-
-# 继续对话
-echo "请查看相关的 Prometheus 指标" | ./bin/alert-agent chat -s sess_abc123
-# 输出：Agent: 查询到以下指标...
-
-# 再追问
-echo "如何优化这些指标？" | ./bin/alert-agent chat -s sess_abc123
-# 输出：Agent: 建议采取以下措施...
-```
-
-## 模块详解
-
-### RAG Retriever
-
-**文件结构：**
-```
-historical-alerts/
-├── 2024-01-15-highcpu.json
-├── 2024-01-20-oom.json
-└── 2024-02-01-network.json
-
-incident-cases/
-├── CASE-2024-001.md
-├── CASE-2024-002.md
-└── CASE-2024-003.md
-```
-
-**案例文件格式 (Markdown + Front Matter)：**
-```markdown
----
-id: CASE-2024-001
-alertname: HighCPUUsage
-severity: critical
-timestamp: 2024-01-15T10:30:00Z
-resolution_time: 45m
-root_cause: 内存泄漏导致 GC 频繁
----
-
-# API Server 内存泄漏导致 CPU 飙升
-
-## 问题描述
-Pod api-server-7d8f9c 持续 CPU 使用率 > 95%，伴随 OOMKilled 重启。
-
-## 根因分析
-最近部署的版本引入了未关闭的 HTTP 连接，导致内存泄漏...
-
-## 处置步骤
-1. 回滚到上一版本
-2. 检查连接池配置
-3. 添加内存泄漏检测
-
-## 经验教训
-- 部署前必须运行内存压力测试
-- 添加连接数监控告警
-```
-
-**相似度评分算法：**
-- 元数据匹配（alertname, severity）：权重 2.0
-- 内容关键词匹配：权重 1.0
-- 停用词过滤（the, a, is, in 等）
-- 归一化到 [0, 1] 区间
-
-### Alert Aggregator
-
-**聚合算法流程：**
-```
-1. 指纹去重 → 移除完全相同的告警
-2. 时间排序 → 按 StartsAt 排序
-3. 分组 → 按 (namespace, pod/node) 分组
-4. 滑动窗口合并 → 窗口内重叠的组合并
-5. 模式检测 → 识别 same_pod/same_node/cascade 等模式
-6. 严重性计算 → max(severity) 或升级到 critical
-```
-
-**模式识别规则：**
-- `same_pod`: 同一 Pod 的多个告警
-- `same_node`: 同一 Node 上多个 Pod 的告警
-- `same_namespace`: 同一 Namespace 跨 Pod 的告警
-- `cascade`: 依赖链告警（通过 `depends_on` / `caused_by` 标签或时间顺序推断）
-
-**严重性升级：**
-- 默认：取组内所有告警的最大严重性
-- 升级条件：组内告警数 ≥ 3 → 自动升级为 `critical`
-
-### Session Store
-
-**内存存储 (MemoryStore)：**
-- 线程安全（sync.RWMutex）
-- TTL 自动过期（默认 24 小时）
-- 最大会话数限制（默认 1000，LRU 淘汰）
-- 定期清理 goroutine
-
-**文件存储 (FileStore)：**
-- JSON 文件持久化
-- 原子写入（temp + rename）
-- index.json 索引文件加速查找
-- 自动重建索引
-
-### Notifier
-
-**飞书卡片示例：**
 ```json
 {
-  "msg_type": "interactive",
-  "card": {
-    "header": {
-      "title": {"tag": "plain_text", "content": "🚨 HighCPUUsage - Critical"},
-      "template": "red"
-    },
-    "elements": [
-      {
-        "tag": "div",
-        "text": {"tag": "lark_md", "content": "**基本信息**\n告警: HighCPUUsage\nPod: api-1\n持续: 15m"}
-      },
-      {
-        "tag": "div",
-        "text": {"tag": "lark_md", "content": "**根因假设**\n内存泄漏导致 GC 频繁触发"}
-      },
-      {
-        "tag": "action",
-        "actions": [
-          {
-            "tag": "button",
-            "text": {"tag": "plain_text", "content": "查看详情"},
-            "url": "http://localhost:8080/api/sessions/sess_xyz789"
-          }
-        ]
-      }
-    ]
-  }
+  "session_id": "a1b2c3d4e5f6...",
+  "reply": "初步判断为高频 GC 引发 CPU 飙升，建议检查堆内存增长趋势。",
+  "request_id": "4e8b..."
 }
 ```
 
-## 性能优化
+> 当 LLM 回复恰好包含可解析的结构化分析 JSON 时，响应还会额外包含 `"analysis": { ... }` 字段；自然语言追问则始终完整保留在 `"reply"` 中。
 
-### RAG 缓存
-```yaml
-rag:
-  cache_ttl: 5m  # 5 分钟内相同查询直接返回缓存结果
+```bash
+# 第二轮：携带 session_id 追问
+curl -X POST http://localhost:8080/api/chat/a1b2c3d4e5f6... \
+  -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer ${API_KEY}" \
+  -d '{
+    "message": "具体应该采集哪些 pprof 指标来确认是否存在内存泄漏？"
+  }'
+
+# 按 alert_id 查询关联的全部会话
+curl -X GET http://localhost:8080/api/sessions/alert-highcpu-001 \
+  -H "Authorization: Bearer ${API_KEY}"
 ```
 
-### 批量分析并行
-- AnalyzeBatch 内部并行分析多个告警
-- 使用 goroutine 池控制并发数（默认 10）
+**`GET /api/sessions/:alert_id` 响应示例：**
 
-### 通知超时控制
-```yaml
-notification:
-  platforms:
-    - timeout: 10s  # 单个通知超时
+```json
+{
+  "sessions": [
+    {
+      "id": "a1b2c3d4e5f6...",
+      "alert_id": "alert-highcpu-001",
+      "messages": [ ... ],
+      "created_at": "2026-01-15T10:40:00Z",
+      "updated_at": "2026-01-15T10:42:00Z"
+    }
+  ],
+  "count": 1,
+  "alert_id": "alert-highcpu-001",
+  "request_id": "9a0c..."
+}
 ```
 
-## 监控指标
+### 5. CLI 多轮对话与单条分析
+
+```bash
+# 单条文件分析（make analyze 的底层命令）
+./bin/alert-agent analyze -c config.yaml --file examples/sample-alert.json
+
+# CLI 创建多轮对话（session_id 会输出到 stderr，回复输出到 stdout）
+./bin/alert-agent chat -c config.yaml \
+  --alert-id alert-highcpu-001 \
+  --message "分析 HighCPUUsage 告警"
+
+# 继续已有会话（需配置 session.store: file 才能跨 CLI 进程持久化）
+./bin/alert-agent chat -c config.yaml \
+  -s <session_id> \
+  --message "请给出分步排查命令"
+```
+
+## 并发控制与 Prometheus 监控指标
+
+### 批量分析并发池
+- `AlertAnalyzerV2.AnalyzeBatch` 使用 `golang.org/x/sync/errgroup` 配合 `eg.SetLimit(limit)` 控制并发上限。
+- 并发度通过 `analysis.max_concurrency` 配置，默认值为 **`5`**（当未配置或 `<= 0` 时回退到默认值 `5`）。
+- 单个告警组分析失败不会取消同批次其他健康告警组的执行，最终聚合返回部分结果与错误摘要。
+
+### `/metrics` 导出指标清单
+
+`GET /metrics` 使用独立 `prometheus.Registry` 配合 `promhttp.HandlerFor(..., EnableOpenMetrics: true)` 暴露真实指标（除标准 `go_*` / `process_*` 采集器外，业务指标均以 `alert_agent_` 为命名空间前缀）：
+
+| 指标名 | 类型 | 标签 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `alert_agent_http_requests_total` | Counter | `method`, `path`, `status` | HTTP 请求总数 |
+| `alert_agent_http_request_duration_seconds` | Histogram | `method`, `path` | HTTP 请求耗时（秒） |
+| `alert_agent_analysis_total` | Counter | `mode`, `status` | 分析执行总数（`mode`: `v1`/`v2_rag`/`batch`/`chat`；`status`: `success`/`error`） |
+| `alert_agent_analysis_duration_seconds` | Histogram | `mode` | 分析执行延迟（秒） |
+| `alert_agent_analysis_errors_total` | Counter | `mode` | 分析失败总数 |
+| `alert_agent_aggregator_input_alerts_total` | Counter | — | 聚合器累计接收告警总数 |
+| `alert_agent_aggregator_groups_total` | Counter | — | 聚合器累计输出分组总数 |
+| `alert_agent_aggregator_reduction_ratio` | Gauge | — | 最近一次聚合的压缩比（`groups / input_alerts`） |
+| `alert_agent_rag_retrievals_total` | Counter | `status` | RAG 检索次数（`hit`/`miss`/`error`） |
+| `alert_agent_rag_errors_total` | Counter | — | RAG 检索错误总数 |
+| `alert_agent_notifications_total` | Counter | `platform`, `status` | 通知投递次数（`platform`: `feishu`/`slack`/`dingtalk`；`status`: `sent`/`failed`/`suppressed`） |
+
+**常用 PromQL 查询示例：**
 
 ```promql
-# 分析请求数
-alert_analysis_requests_total{version="v2"}
+# V2 RAG 分析 P95 延迟
+histogram_quantile(0.95, sum(rate(alert_agent_analysis_duration_seconds_bucket{mode="v2_rag"}[5m])) by (le))
 
-# 分析延迟
-alert_analysis_duration_seconds{version="v2",quantile="0.95"}
+# RAG 检索命中率
+sum(rate(alert_agent_rag_retrievals_total{status="hit"}[5m]))
+/
+clamp_min(sum(rate(alert_agent_rag_retrievals_total[5m])), 1)
 
-# RAG 命中率
-alert_rag_cache_hit_total / alert_rag_query_total
+# 告警聚合最新压缩比
+alert_agent_aggregator_reduction_ratio
 
-# 告警聚合压缩率
-alert_aggregator_reduction_ratio
-
-# 通知成功率
-alert_notification_success_total / alert_notification_total
-
-# Session 活跃数
-alert_session_active_count
+# 各平台通知发送成功率
+sum by (platform) (rate(alert_agent_notifications_total{status="sent"}[5m]))
+/
+clamp_min(sum by (platform) (rate(alert_agent_notifications_total{status=~"sent|failed"}[5m])), 1)
 ```
-
-## 演进路线
-
-### V3 — 生产级
-- [ ] **向量数据库 RAG**：接入 Milvus / Qdrant，支持语义检索
-- [ ] **多 Agent 协作**：用 Eino DeepAgent 拆分专业子 Agent
-- [ ] **自动修复**：低风险操作自动执行（重启 Pod、扩容）
-- [ ] **审计日志**：全链路 trace + 分析结果持久化到 ES
-- [ ] **评估体系**：分析准确率、处置时效、Agent 幻觉率
-- [ ] **权限控制**：RBAC + 操作审批（Human-in-the-Loop）
 
 ## 故障排查
 
-### RAG 未命中历史案例
-```bash
-# 检查 RAG 目录是否正确
-ls -la ./historical-alerts/
-ls -la ./incident-cases/
-
-# 检查文件格式
-cat ./incident-cases/CASE-2024-001.md | head -20
-
-# 查看日志
-tail -f /var/log/alert-agent.log | grep -i rag
-```
-
-### 告警聚合过度
-```yaml
-# 调整窗口大小
-aggregator:
-  window_duration: 2m  # 从 5m 减小到 2m
-  min_alerts_for_escalation: 5  # 提高升级阈值
-```
-
-### Session 丢失
-```bash
-# 检查 Session 目录
-ls -la ./sessions/
-cat ./sessions/index.json | jq .
-
-# 切换为文件存储
-session:
-  store: file  # 而不是 memory
-```
-
-### 通知发送失败
-```bash
-# 测试 Webhook URL
-curl -X POST "YOUR_FEISHU_WEBHOOK_URL" \
-  -H 'Content-Type: application/json' \
-  -d '{"msg_type":"text","content":{"text":"test"}}'
-
-# 查看重试日志
-tail -f /var/log/alert-agent.log | grep -i notifier
-```
-
-## 最佳实践
-
-1. **RAG 数据质量**
-   - 定期清理过时的历史案例（> 6 个月）
-   - 案例必须包含完整的根因分析和处置步骤
-   - 使用统一的 Front Matter 格式
-
-2. **告警聚合调优**
-   - 根据业务特点调整窗口大小
-   - 监控聚合压缩率，理想值 30-70%
-   - 定期审查模式识别规则
-
-3. **Session 管理**
-   - 生产环境使用文件存储而非内存存储
-   - 设置合理的 TTL（24h 适用于大多数场景）
-   - 监控活跃 Session 数，避免内存溢出
-
-4. **通知策略**
-   - 关键告警才发送通知，避免告警疲劳
-   - 使用 MultiNotifier 实现多平台冗余
-   - 设置合理的超时和重试策略
-
-5. **性能监控**
-   - 监控分析延迟 P95，目标 < 30s
-   - 监控 RAG 缓存命中率，目标 > 50%
-   - 监控通知成功率，目标 > 95%
+- **启动报 `unmarshalling config` 未知字段错误**：配置加载已启用 `UnmarshalExact`，请对照 [config.example.yaml](../config.example.yaml) 检查是否存在拼写错误或旧版键名（例如已废弃的 `llm.api_base_url`、`runbooks.directory`、`notifications`）。
+- **请求 `/api/*` 返回 `401 Unauthorized`**：`server.auth.enabled` 默认为 `true`，请检查是否传入 `Authorization: Bearer <api_key>` 或 `X-API-Key: <api_key>`。
+- **`GET /api/sessions/:alert_id` 返回 `503 Service Unavailable`**：确认已在 `config.yaml` 中启用 `session.enabled: true`（或启动时传入 `--enable-session` / `--v2`）。
+- **LLM 提示 `kubernetes_status` 不可用**：属预期安全保护（`kubernetes.allow_mock: false`）。真实 `client-go` 尚未接入前，请勿在生产开启 `allow_mock: true`。
+- **飞书/钉钉 HTTP 200 但日志报发送失败**：通知器会解析响应体中的 `code`（飞书）与 `errcode`（钉钉），请检查机器人关键词策略、加签 `secret` 配置或目标域名是否命中内网 SSRF 防护策略。

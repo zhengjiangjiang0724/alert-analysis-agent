@@ -23,11 +23,11 @@ import (
 	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
 
-	"github.com/sre/alert-analysis-agent/internal/agent"
-	"github.com/sre/alert-analysis-agent/internal/aggregator"
-	"github.com/sre/alert-analysis-agent/internal/metrics"
-	"github.com/sre/alert-analysis-agent/internal/model"
-	"github.com/sre/alert-analysis-agent/internal/session"
+	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/agent"
+	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/aggregator"
+	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/metrics"
+	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/model"
+	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/session"
 )
 
 // ---------------------------------------------------------------------------

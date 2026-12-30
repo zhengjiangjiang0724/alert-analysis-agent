@@ -13,14 +13,14 @@
   "annotations": {
     "summary": "Pod OOMKilled - payment-service exceeded memory limit",
     "description": "Pod payment-service-5f8b7c-m3n9p was killed due to exceeding its memory limit of 2Gi. Container memory usage reached 2.1Gi before OOM kill.",
-    "runbook_url": "https://wiki.internal/runbooks/oom-killed",
+    "runbook_url": "https://wiki.example.com/runbooks/oom-killed",
     "root_cause": "unbounded cache growth - LRU cache had no max size configured, grew indefinitely until OOM",
     "resolution": "Added max size limit to LRU cache (10000 entries), added memory usage alerting at 80% threshold."
   },
   "startsAt": "2024-02-20T14:15:00Z",
   "endsAt": "2024-02-20T14:25:00Z",
   "fingerprint": "f7e8d9c0b1a2",
-  "generatorURL": "http://prometheus.internal:9090/graph?g0.expr=kube_pod_container_status_last_terminated_reason",
+  "generatorURL": "https://prometheus.example.com/graph?g0.expr=kube_pod_container_status_last_terminated_reason",
   "namespace": "production",
   "pod": "payment-service-5f8b7c-m3n9p",
   "node": "worker-node-01"

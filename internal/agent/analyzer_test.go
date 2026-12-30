@@ -21,11 +21,11 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
-	"github.com/sre/alert-analysis-agent/internal/aggregator"
-	"github.com/sre/alert-analysis-agent/internal/config"
-	"github.com/sre/alert-analysis-agent/internal/model"
-	"github.com/sre/alert-analysis-agent/internal/session"
-	"github.com/sre/alert-analysis-agent/internal/tools"
+	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/aggregator"
+	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/config"
+	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/model"
+	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/session"
+	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/tools"
 )
 
 // mockChatModel implements einomodel.ToolCallingChatModel for real Eino ADK tests.

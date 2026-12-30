@@ -25,11 +25,11 @@ import (
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 
-	"github.com/sre/alert-analysis-agent/internal/agent"
-	"github.com/sre/alert-analysis-agent/internal/aggregator"
-	"github.com/sre/alert-analysis-agent/internal/config"
-	"github.com/sre/alert-analysis-agent/internal/model"
-	"github.com/sre/alert-analysis-agent/internal/session"
+	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/agent"
+	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/aggregator"
+	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/config"
+	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/model"
+	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/session"
 )
 
 // serverMockChatModel implements einomodel.ToolCallingChatModel for real server+agent integration tests.

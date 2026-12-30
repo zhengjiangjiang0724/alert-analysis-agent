@@ -16,13 +16,13 @@ import (
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
 
-	"github.com/sre/alert-analysis-agent/internal/aggregator"
-	"github.com/sre/alert-analysis-agent/internal/config"
-	"github.com/sre/alert-analysis-agent/internal/metrics"
-	"github.com/sre/alert-analysis-agent/internal/model"
-	"github.com/sre/alert-analysis-agent/internal/notifier"
-	"github.com/sre/alert-analysis-agent/internal/rag"
-	"github.com/sre/alert-analysis-agent/internal/session"
+	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/aggregator"
+	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/config"
+	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/metrics"
+	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/model"
+	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/notifier"
+	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/rag"
+	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/session"
 )
 
 const (

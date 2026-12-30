@@ -8,7 +8,7 @@ import (
 
 	"github.com/spf13/viper"
 
-	"github.com/sre/alert-analysis-agent/internal/notifier"
+	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/notifier"
 )
 
 // Config holds all configuration for the alert analysis agent.

@@ -24,19 +24,19 @@ import (
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 
-	"github.com/sre/alert-analysis-agent/internal/agent"
-	"github.com/sre/alert-analysis-agent/internal/config"
-	"github.com/sre/alert-analysis-agent/internal/model"
-	"github.com/sre/alert-analysis-agent/internal/notifier"
-	"github.com/sre/alert-analysis-agent/internal/server"
-	"github.com/sre/alert-analysis-agent/internal/session"
+	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/agent"
+	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/config"
+	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/model"
+	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/notifier"
+	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/server"
+	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/session"
 )
 
 // Build-time variables set via ldflags.
 var (
-	version = "dev"
-	commit  = "none"
-	date    = "unknown"
+	version   = "dev"
+	commit    = "none"
+	buildDate = "unknown"
 )
 
 // Global flags.
@@ -620,7 +620,7 @@ func versionCmd() *cobra.Command {
 		Run: func(cmd *cobra.Command, args []string) {
 			fmt.Printf("alert-agent %s\n", version)
 			fmt.Printf("  commit:  %s\n", commit)
-			fmt.Printf("  built:   %s\n", date)
+			fmt.Printf("  built:   %s\n", buildDate)
 		},
 	}
 }
@@ -662,5 +662,5 @@ func printBanner() {
                                             /___/
 `
 	fmt.Print(banner)
-	fmt.Printf("  Version: %s | Commit: %s | Built: %s\n\n", version, commit, date)
+	fmt.Printf("  Version: %s | Commit: %s | Built: %s\n\n", version, commit, buildDate)
 }

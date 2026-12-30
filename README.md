@@ -1,202 +1,175 @@
 # Alert Analysis Agent
 
-基于 [Eino ADK](https://github.com/cloudwego/eino) 的 SRE 告警分析智能体，支持 RAG 增强、告警风暴识别、多轮对话和通知集成。
+[![CI](https://github.com/zhengjiangjiang0724/alert-analysis-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/zhengjiangjiang0724/alert-analysis-agent/actions/workflows/ci.yml)
+[![Go Version](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go)](https://go.dev/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
+基于 [CloudWeGo Eino ADK](https://github.com/cloudwego/eino) 的 SRE 告警分析智能体，支持告警风暴滑动窗口聚合、中英文 RAG 历史案例检索、多轮对话会话管理、多平台通知集成与 Prometheus 可观测性指标暴露。
 
 > **项目定位**：个人脱敏开源原型版本，用于验证基于 CloudWeGo Eino 的告警风暴滑动窗口聚合、RAG 历史故障案例检索与只读智能排障架构（企业级实践可按需扩展为确定性 DAG 并行采集 + 独立只读 MCP Server 隔离层）。
 
 ## 功能特性
 
-### V1 核心功能
-- **Eino ADK Agent**：基于 ReAct 模式的智能告警分析
-- **Prometheus 查询**：自动获取相关指标数据
-- **Kubernetes 状态检查**：查询 Pod/Node 健康状态
-- **Runbook 关联**：匹配运维手册提供处置建议
-- **结构化输出**：JSON 格式的根因分析和处置建议
+### V1 核心能力
+- **Eino ADK ReAct Agent**：基于 OpenAI 兼容模型与工具调用循环进行告警分析，严格传播事件错误与模型重试配置
+- **Prometheus 指标查询 (`prometheus_query`)**：复用连接池与响应体大小上限，支持 Bearer Token / Basic Auth / 自定义请求头
+- **Runbook 关联 (`runbook_lookup`)**：从本地 Markdown 运维手册目录检索处置步骤
+- **Kubernetes 状态工具 (`kubernetes_status`)**：**真实 `k8s.io/client-go` 集成尚未接入（规划中）**；为避免虚假健康数据误导生产根因分析，内置 Mock 默认关闭（`kubernetes.allow_mock: false`），调用时返回未配置错误；仅限本地演示时显式开启
+- **安全基线**：`/api/*` 默认启用 fail-closed 鉴权（`Authorization: Bearer` / `X-API-Key`），`/webhook/alertmanager` 支持 HMAC-SHA256 验签与 Bearer 共享密钥校验，告警文本使用 `<untrusted_alert_data>` 边界隔离
 
-### V2 增强功能
-- **RAG 增强**：检索历史告警和故障案例，参考过去的根因分析
-- **告警风暴识别**：滑动窗口聚合相关告警，自动升级严重性
-- **多轮对话**：Session 管理，支持追问深入分析
-- **通知集成**：飞书/Slack/钉钉多平台推送
+### V2 增强能力
+- **中英文 RAG 检索 (`search_historical_cases`)**：支持 Unicode/CJK 分词与 BM25 相似度评分、UTF-8 安全截断及 TTL 缓存
+- **告警风暴识别与聚合 (`SlidingWindowAggregator`)**：指纹去重、分层拓扑聚合（`same_pod` / `same_node` / `same_namespace` / `cascade`）、自动严重度升级，配合 `errgroup` 有界并发池（`analysis.max_concurrency`，默认 `5`）批量分析
+- **多轮对话 (`Session`)**：支持 `memory` / `file` 两种后端、严格 `session_id` 白名单校验、滑动窗口历史裁剪
+- **多平台通知 (`Notifier`)**：支持飞书交互卡片、Slack Block Kit、钉钉 Markdown，内置飞书/钉钉 HMAC-SHA256 加签、HTTP 200 业务错误码解析、Outbound SSRF 防护、严重度门槛过滤与去重冷却
+- **可观测性 (`/metrics`)**：基于 `prometheus/client_golang` 暴露标准 Prometheus / OpenMetrics 抓取指标
+
+## 架构设计
+
+```mermaid
+flowchart LR
+    AM["Alertmanager / API Client"] --> HTTP["Gin HTTP Server\n(Auth / HMAC / Metrics)"]
+    HTTP --> AGG["SlidingWindowAggregator\n(Dedup & Storm Grouping)"]
+    AGG --> POOL["errgroup Bounded Pool\n(analysis.max_concurrency)"]
+    POOL --> AGENT["Eino ADK ReAct Agent"]
+    AGENT --> PROM["prometheus_query"]
+    AGENT --> RB["runbook_lookup"]
+    AGENT --> RAG["search_historical_cases\n(CJK + BM25 RAG)"]
+    AGENT --> K8S["kubernetes_status\n(Disabled by Default)"]
+    AGENT <--> SESS["Session Store\n(memory / file)"]
+    POOL --> NOTIFY["Policy + MultiNotifier\n(Feishu / Slack / DingTalk)"]
+    HTTP --> METRICS["GET /metrics\n(Prometheus Registry)"]
+```
 
 ## 快速开始
 
-### 1. 安装依赖
+### 1. 准备配置
 
-```bash
-go mod tidy
-```
-
-### 2. 配置
+`config.example.yaml` 与 `internal/config/config.go` 中的严格 Schema 保持一致。加载器使用独立 `viper.New()` 实例配合 `UnmarshalExact`（**拒绝任何未知字段**）和 `Validate()` 启动期校验，并支持 `ALERT_AGENT_` 前缀环境变量覆盖（例如 `ALERT_AGENT_LLM_API_KEY`、`ALERT_AGENT_SERVER_AUTH_API_KEY`、`ALERT_AGENT_SERVER_WEBHOOK_AUTH_SHARED_SECRET`）。
 
 ```bash
 cp config.example.yaml config.yaml
-# 编辑 config.yaml，填入 LLM API Key 和 Prometheus 地址
+# 编辑 config.yaml，至少填入真实 llm.api_key，并按需修改 server.auth.api_key 与 server.webhook_auth.shared_secret
 ```
 
-### 3. 构建
+### 2. 构建与查看版本
 
 ```bash
 make build
+./bin/alert-agent version
 ```
 
-### 4. 启动服务
+### 3. 启动服务
+
+当 `config.yaml` 中任一 V2 区块（`rag.enabled`、`session.enabled`、`aggregator.enabled`、`notification.enabled`）为 `true`，或传入 `--v2` / 任意 V2 CLI flags 时，服务自动进入 V2 模式。V2 配置以 `agent.ToV2Config(cfg)` 为基线，**仅显式传入的 CLI flags 会覆盖对应字段**，不会清空 YAML 中已配置的其他 V2 选项。
 
 ```bash
-# V1 基础版
+# 使用 config.yaml 启动（若 YAML 中启用了任意 V2 特性将自动开启 V2）
 ./bin/alert-agent serve -c config.yaml
 
-# V2 增强版（启用 RAG、Session、聚合、通知）
-./bin/alert-agent serve -c config.yaml --v2
+# 显式启用 V2 并按需用 CLI flags 覆盖部分配置
+./bin/alert-agent serve -c config.yaml --v2 \
+  --rag-dirs "./historical-alerts,./incident-cases,./runbooks" \
+  --aggregator-window 5m
 ```
 
-### 5. 发送告警
+### 4. 发送示例 Alertmanager Webhook
+
+> 注意：`POST /webhook/alertmanager` 接收标准 Alertmanager Webhook 载荷（包含顶层 `alerts` 数组），请使用 `examples/sample-alertmanager-webhook.json`。若沿用 `config.example.yaml` 中 `server.webhook_auth.enabled: true`，需携带 `Authorization: Bearer <shared_secret>` 或 `X-Signature-256: sha256=<hex>`。
 
 ```bash
+export WEBHOOK_SECRET="your-webhook-secret"
+
 curl -X POST http://localhost:8080/webhook/alertmanager \
   -H 'Content-Type: application/json' \
-  -d @examples/sample-alert.json
+  -H "Authorization: Bearer ${WEBHOOK_SECRET}" \
+  -d @examples/sample-alertmanager-webhook.json
 ```
+
+### 5. CLI 单条分析
+
+`make analyze` 会自动构建二进制并调用 `--file examples/sample-alert.json`：
+
+```bash
+make analyze
+# 等价于：
+./bin/alert-agent analyze --file examples/sample-alert.json
+```
+
+## HTTP API 一览
+
+所有 `/api/*` 接口默认启用鉴权（`server.auth.enabled: true`），请求需附带 `Authorization: Bearer <api_key>` 或 `X-API-Key: <api_key>`。
+
+| 方法与路径 | 模式 | 鉴权 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `GET /health` | V1 / V2 | 免鉴权 | 存活探针，返回 `{"status":"ok","timestamp":"..."}` |
+| `GET /metrics` | V1 / V2 | 免鉴权 | Prometheus / OpenMetrics 监控指标（生产建议在网关层限制访问） |
+| `POST /webhook/alertmanager` | V1 / V2 | `webhook_auth` | 接收 `AlertmanagerPayload`；V2 自动走聚合 + RAG + 通知管线 |
+| `POST /api/analyze` | V1 / V2 | `auth` | 单条 `model.Alert` 分析，返回 `model.AnalysisResult` |
+| `POST /api/analyze/v2` | V2 | `auth` | 单条 `model.Alert` 的 RAG 增强分析，返回 `model.AnalysisResult` |
+| `POST /api/analyze/batch` | V2 | `auth` | 接收顶层 JSON 数组 `[]model.Alert`（如 `examples/sample-batch.json`），返回 `results` 与 `groups` |
+| `POST /api/chat` | V2 | `auth` | 创建新多轮对话会话，返回 `session_id`、`reply` 与可选 `analysis` |
+| `POST /api/chat/:session_id` | V2 | `auth` | 在已有会话中继续追问 |
+| `GET /api/sessions/:alert_id` | V2 | `auth` | 查询指定 `alert_id` 关联的全部会话列表 |
+
+详细请求/响应 JSON 契约、Prometheus 指标清单及 V2 调优说明请参阅 [V2 完整使用指南](docs/V2_GUIDE.md)。
 
 ## 项目结构
 
-```
+```text
 alert-analysis-agent/
-├── cmd/alert-agent/          # CLI 入口
+├── cmd/alert-agent/          # CLI 入口（serve / analyze / chat / version）
 ├── internal/
-│   ├── agent/                # Eino ADK Agent（V1 + V2）
-│   ├── aggregator/           # 告警聚合和风暴识别
-│   ├── config/               # 配置管理
-│   ├── model/                # 数据模型
-│   ├── notifier/             # 飞书/Slack/钉钉通知
-│   ├── rag/                  # RAG 检索增强
-│   ├── server/               # HTTP API
-│   ├── session/              # 多轮对话 Session 管理
-│   └── tools/                # Prometheus/K8s/Runbook Tools
-├── historical-alerts/        # 历史告警数据（RAG）
-├── incident-cases/           # 故障案例库（RAG）
-├── runbooks/                 # 运维手册
-├── examples/                 # 示例数据
-└── docs/                     # 文档
+│   ├── agent/                # Eino ADK Agent（V1 + V2、ToV2Config、errgroup 并发池）
+│   ├── aggregator/           # 滑动窗口告警聚合与风暴模式检测
+│   ├── config/               # 严格 Schema 配置加载（UnmarshalExact + Validate）
+│   ├── metrics/              # Prometheus 指标定义与 Registry
+│   ├── model/                # Alert / AlertmanagerPayload / AnalysisResult / ChatResponse
+│   ├── notifier/             # 飞书 / Slack / 钉钉通知器、加签、SSRF 防护与策略封装
+│   ├── rag/                  # CJK/Unicode 分词 + BM25 本地文件检索与 RAG Tool
+│   ├── server/               # Gin HTTP Server、鉴权/验签中间件与 V1/V2 路由
+│   ├── session/              # MemoryStore / FileStore 会话存储与上下文裁剪
+│   └── tools/                # Prometheus / Runbook / Kubernetes（Mock 默认禁用）工具
+├── historical-alerts/        # 历史告警样例（RAG 默认目录）
+├── incident-cases/           # 故障案例样例（RAG 默认目录）
+├── runbooks/                 # Markdown 运维手册
+├── examples/                 # 示例载荷（Webhook / 单条 / 批量）
+├── docs/V2_GUIDE.md          # V2 API 契约与运维指南
+├── .github/workflows/ci.yml  # GitHub Actions CI（test / lint / security / docker）
+├── Dockerfile                # 多阶段、多架构（TARGETOS/TARGETARCH）非 root 容器镜像
+└── Makefile                  # 构建、测试、格式化、样例分析与容器构建目标
 ```
 
 ## 核心依赖
 
 | 依赖 | 用途 |
-|------|------|
-| [Eino](https://github.com/cloudwego/eino) | LLM Agent 框架 |
-| [Gin](https://github.com/gin-gonic/gin) | HTTP Server |
-| [Cobra](https://github.com/spf13/cobra) | CLI |
-| [Viper](https://github.com/spf13/viper) | 配置管理 |
+| :--- | :--- |
+| [CloudWeGo Eino](https://github.com/cloudwego/eino) | LLM ADK Agent 与工具调用编排 |
+| [Gin](https://github.com/gin-gonic/gin) | HTTP Server 与中间件 |
+| [Prometheus client_golang](https://github.com/prometheus/client_golang) | `/metrics` 指标采集与暴露 |
+| [Cobra](https://github.com/spf13/cobra) & [Viper](https://github.com/spf13/viper) | CLI 子命令与严格配置加载 |
 | [Zap](https://github.com/uber-go/zap) | 结构化日志 |
+| [golang.org/x/sync](https://pkg.go.dev/golang.org/x/sync/errgroup) | 批量分析有界并发控制 |
 
-## 架构设计
-
-```
-Alertmanager Webhook ──→ HTTP Server (Gin)
-                              │
-                              ▼
-                    AlertAnalyzer (Eino ADK)
-                    ┌──────────────────────┐
-                    │ ChatModelAgent       │
-                    │ ├─ System Prompt     │
-                    │ ├─ prometheus_query  │
-                    │ ├─ kubernetes_status │
-                    │ ├─ runbook_lookup    │
-                    │ └─ search_historical │
-                    │                      │
-                    │ ReAct: 思考→调用工具  │
-                    │ →观察→再思考→输出    │
-                    └──────────────────────┘
-                              │
-                              ▼
-                    AnalysisResult (JSON)
-```
-
-## V2 API
-
-### RAG 增强分析
-```bash
-POST /api/analyze/v2
-```
-
-### 批量分析 + 告警聚合
-```bash
-POST /api/analyze/batch
-```
-
-### 多轮对话
-```bash
-POST /api/chat
-POST /api/chat/:session_id
-```
-
-## 配置示例
-
-```yaml
-server:
-  addr: ":8080"
-  timeout: 45s
-
-llm:
-  api_key: "sk-your-key"
-  base_url: "https://api.openai.com/v1"
-  model: "gpt-4o"
-  temperature: 0.3
-
-prometheus:
-  address: "http://prometheus:9090"
-
-# V2: RAG 增强
-rag:
-  enabled: true
-  directories:
-    - ./historical-alerts
-    - ./incident-cases
-  cache_ttl: 5m
-
-# V2: 多轮对话
-session:
-  enabled: true
-  store: file
-  directory: ./sessions
-  ttl: 24h
-
-# V2: 告警聚合
-aggregator:
-  enabled: true
-  window_duration: 5m
-
-# V2: 通知集成
-notification:
-  enabled: true
-  platforms:
-    - type: feishu
-      webhook_url: "https://open.feishu.cn/open-apis/bot/v2/hook/xxx"
-      enabled: true
-```
-
-## 开发
+## 开发与验证
 
 ```bash
-# 运行测试
+# 运行全部单测（含竞态检测）
 make test
 
-# 代码检查
-make lint
-
-# 格式化代码
+# 运行代码格式化
 make fmt
 
-# Docker 构建
+# 运行 golangci-lint（需本地安装 golangci-lint v2）
+make lint
+
+# 构建并测试样例单条分析 CLI
+make analyze
+
+# 构建 Docker 镜像
 make docker-build
 ```
 
-## 文档
-
-- [V1 项目概览](docs/PROJECT_OVERVIEW.md)
-- [V2 完整使用指南](docs/V2_GUIDE.md)
-
 ## License
 
-MIT
+本项目采用 [MIT License](LICENSE) 开源许可。
