@@ -3,13 +3,13 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
-	"github.com/cloudwego/eino-ext/components/model/openai"
 	"github.com/cloudwego/eino/adk"
+	einomodel "github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/components/tool"
-	"github.com/cloudwego/eino/compose"
 	"github.com/cloudwego/eino/schema"
 	"go.uber.org/zap"
 
@@ -19,7 +19,6 @@ import (
 	"github.com/sre/alert-analysis-agent/internal/notifier"
 	"github.com/sre/alert-analysis-agent/internal/rag"
 	"github.com/sre/alert-analysis-agent/internal/session"
-	"github.com/sre/alert-analysis-agent/internal/tools"
 )
 
 // V2Analyzer extends the base Analyzer interface with RAG, multi-turn conversation,
@@ -31,8 +30,8 @@ type V2Analyzer interface {
 	// AnalyzeWithRAG performs analysis enhanced with historical case retrieval.
 	AnalyzeWithRAG(ctx context.Context, alert model.Alert) (*model.AnalysisResult, error)
 
-	// Chat continues a multi-turn conversation about an alert.
-	Chat(ctx context.Context, sessionID string, userMessage string) (*model.AnalysisResult, string, error)
+	// Chat continues (or creates when sessionID is empty) a multi-turn conversation.
+	Chat(ctx context.Context, sessionID string, userMessage string) (*model.ChatResponse, error)
 
 	// AnalyzeBatch processes multiple alerts with aggregation and storm detection.
 	AnalyzeBatch(ctx context.Context, alerts []model.Alert) ([]model.AnalysisResult, []aggregator.AlertGroup, error)
@@ -43,14 +42,16 @@ type V2Analyzer interface {
 
 // AlertAnalyzerV2 implements V2Analyzer with full feature set.
 type AlertAnalyzerV2 struct {
-	base        Analyzer // V1 analyzer interface
-	cfg         *config.Config
-	logger      *zap.Logger
-	retriever   rag.Retriever
+	base         Analyzer
+	cfg          *config.Config
+	logger       *zap.Logger
+	chatModel    einomodel.ToolCallingChatModel
+	baseTools    []tool.BaseTool
+	retriever    rag.Retriever
 	sessionStore session.Store
-	aggregator  aggregator.Aggregator
-	notifier    notifier.Notifier
-	runner      *adk.Runner
+	aggregator   aggregator.Aggregator
+	notifier     notifier.Notifier
+	runner       *adk.Runner
 }
 
 // Analyze processes a single alert through the base V1 analyzer.
@@ -58,16 +59,27 @@ func (v2 *AlertAnalyzerV2) Analyze(ctx context.Context, alert model.Alert) (*mod
 	return v2.base.Analyze(ctx, alert)
 }
 
+// SessionStore returns the session.Store used by this V2 analyzer (nil if disabled).
+func (v2 *AlertAnalyzerV2) SessionStore() session.Store {
+	return v2.sessionStore
+}
+
 // V2Config holds V2-specific configuration.
 type V2Config struct {
-	EnableRAG       bool
-	EnableSession   bool
-	EnableAggregator bool
-	EnableNotifier  bool
-	RAGDirs         []string
-	SessionDir      string
-	NotifierConfigs []notifier.Config
-	AggregatorWindow time.Duration
+	EnableRAG           bool
+	EnableSession       bool
+	EnableAggregator    bool
+	EnableNotifier      bool
+	RAGDirs             []string
+	RAGCacheTTL         time.Duration
+	SessionStoreType    string
+	SessionDir          string
+	SessionTTL          time.Duration
+	SessionMaxSessions  int
+	SessionStore        session.Store
+	NotifierConfigs     []notifier.Config
+	AggregatorWindow    time.Duration
+	AggregatorMinAlerts int
 }
 
 // ToV2Config converts a config.Config to a V2Config for use with NewV2Analyzer.
@@ -75,24 +87,100 @@ type V2Config struct {
 // to avoid a circular import (agent already imports config).
 func ToV2Config(cfg *config.Config) V2Config {
 	return V2Config{
-		EnableRAG:        cfg.RAG.Enabled,
-		EnableSession:    cfg.Session.Enabled,
-		EnableAggregator: cfg.Aggregator.Enabled,
-		EnableNotifier:   cfg.Notification.Enabled,
-		RAGDirs:          cfg.RAG.Directories,
-		SessionDir:       cfg.Session.Directory,
-		NotifierConfigs:  cfg.ToNotifierConfigs(),
-		AggregatorWindow: cfg.Aggregator.WindowDuration,
+		EnableRAG:           cfg.RAG.Enabled,
+		EnableSession:       cfg.Session.Enabled,
+		EnableAggregator:    cfg.Aggregator.Enabled,
+		EnableNotifier:      cfg.Notification.Enabled,
+		RAGDirs:             append([]string(nil), cfg.RAG.Directories...),
+		RAGCacheTTL:         cfg.RAG.CacheTTL,
+		SessionStoreType:    cfg.Session.Store,
+		SessionDir:          cfg.Session.Directory,
+		SessionTTL:          cfg.Session.TTL,
+		SessionMaxSessions:  cfg.Session.MaxSessions,
+		NotifierConfigs:     cfg.ToNotifierConfigs(),
+		AggregatorWindow:    cfg.Aggregator.WindowDuration,
+		AggregatorMinAlerts: cfg.Aggregator.MinAlertsForEscalation,
 	}
 }
 
+// NewSessionStore constructs a session.Store from V2Config so callers (such as
+// main.go) can inject the exact same store instance into both AlertAnalyzerV2
+// and server.NewV2.
+func NewSessionStore(v2cfg V2Config, logger *zap.Logger) (session.Store, error) {
+	if v2cfg.SessionStore != nil {
+		return v2cfg.SessionStore, nil
+	}
+
+	if logger == nil {
+		logger = zap.NewNop()
+	}
+
+	useFileStore := v2cfg.SessionStoreType == "file" || (v2cfg.SessionStoreType == "" && v2cfg.SessionDir != "")
+	if useFileStore {
+		dir := v2cfg.SessionDir
+		if dir == "" {
+			dir = "./sessions"
+		}
+		store, err := session.NewFileStore(dir, session.WithFileStoreLogger(logger))
+		if err != nil {
+			return nil, fmt.Errorf("failed to create file session store: %w", err)
+		}
+		return store, nil
+	}
+
+	var opts []session.MemoryStoreOption
+	opts = append(opts, session.WithLogger(logger))
+	if v2cfg.SessionTTL > 0 {
+		opts = append(opts, session.WithTTL(v2cfg.SessionTTL))
+	}
+	if v2cfg.SessionMaxSessions > 0 {
+		opts = append(opts, session.WithMaxSessions(v2cfg.SessionMaxSessions))
+	}
+	return session.NewMemoryStore(opts...), nil
+}
+
 // NewV2Analyzer creates a V2 analyzer with optional features enabled.
+// It constructs the LLM chat model and base tools once and shares them across
+// both the base analyzer and the V2 RAG runner.
 func NewV2Analyzer(cfg *config.Config, logger *zap.Logger, v2cfg V2Config) (V2Analyzer, error) {
 	if cfg == nil {
 		return nil, fmt.Errorf("config must not be nil")
 	}
 	if logger == nil {
 		return nil, fmt.Errorf("logger must not be nil")
+	}
+
+	ctx := context.Background()
+	chatModel, err := buildChatModel(ctx, cfg)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create chat model: %w", err)
+	}
+
+	baseTools, err := buildBaseTools(cfg, logger)
+	if err != nil {
+		return nil, err
+	}
+
+	return NewV2AnalyzerWithModel(cfg, logger, v2cfg, chatModel, baseTools)
+}
+
+// NewV2AnalyzerWithModel creates an AlertAnalyzerV2 using caller-supplied
+// ChatModel and tool dependencies, sharing them cleanly with the base analyzer.
+func NewV2AnalyzerWithModel(
+	cfg *config.Config,
+	logger *zap.Logger,
+	v2cfg V2Config,
+	chatModel einomodel.ToolCallingChatModel,
+	baseTools []tool.BaseTool,
+) (*AlertAnalyzerV2, error) {
+	if cfg == nil {
+		return nil, fmt.Errorf("config must not be nil")
+	}
+	if logger == nil {
+		return nil, fmt.Errorf("logger must not be nil")
+	}
+	if chatModel == nil {
+		return nil, fmt.Errorf("chat model must not be nil")
 	}
 
 	logger.Info("initializing V2 alert analyzer",
@@ -102,16 +190,26 @@ func NewV2Analyzer(cfg *config.Config, logger *zap.Logger, v2cfg V2Config) (V2An
 		zap.Bool("notifier_enabled", v2cfg.EnableNotifier),
 	)
 
-	// Create base V1 analyzer.
-	base, err := NewAlertAnalyzer(cfg, logger)
+	if baseTools == nil {
+		var err error
+		baseTools, err = buildBaseTools(cfg, logger)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// Build base V1 analyzer reusing the exact same chatModel and baseTools.
+	base, err := NewAlertAnalyzerWithModel(cfg, logger, chatModel, baseTools)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create base analyzer: %w", err)
 	}
 
 	v2 := &AlertAnalyzerV2{
-		base:   base,
-		cfg:    cfg,
-		logger: logger,
+		base:      base,
+		cfg:       cfg,
+		logger:    logger,
+		chatModel: chatModel,
+		baseTools: baseTools,
 	}
 
 	// Initialize RAG retriever if enabled.
@@ -129,18 +227,16 @@ func NewV2Analyzer(cfg *config.Config, logger *zap.Logger, v2cfg V2Config) (V2An
 		v2.retriever = retriever
 	}
 
-	// Initialize session store if enabled.
-	if v2cfg.EnableSession {
+	// Initialize or reuse session store if enabled.
+	if v2cfg.SessionStore != nil {
+		v2.sessionStore = v2cfg.SessionStore
+	} else if v2cfg.EnableSession {
 		logger.Info("initializing session store")
-		if v2cfg.SessionDir != "" {
-			store, err := session.NewFileStore(v2cfg.SessionDir)
-			if err != nil {
-				return nil, fmt.Errorf("failed to create file session store: %w", err)
-			}
-			v2.sessionStore = store
-		} else {
-			v2.sessionStore = session.NewMemoryStore()
+		store, err := NewSessionStore(v2cfg, logger)
+		if err != nil {
+			return nil, err
 		}
+		v2.sessionStore = store
 	}
 
 	// Initialize aggregator if enabled.
@@ -173,7 +269,7 @@ func NewV2Analyzer(cfg *config.Config, logger *zap.Logger, v2cfg V2Config) (V2An
 		}
 	}
 
-	// Build V2 runner with RAG tool if available.
+	// Build V2 runner with RAG tool reusing the shared chatModel and baseTools.
 	if v2.retriever != nil {
 		if err := v2.buildV2Runner(); err != nil {
 			return nil, fmt.Errorf("failed to build V2 runner: %w", err)
@@ -183,59 +279,78 @@ func NewV2Analyzer(cfg *config.Config, logger *zap.Logger, v2cfg V2Config) (V2An
 	return v2, nil
 }
 
-// buildV2Runner creates a new ADK runner with RAG tool added.
+// buildV2Runner creates an ADK runner with the RAG tool appended, reusing the
+// shared chatModel and baseTools without duplicating client initialization.
 func (v2 *AlertAnalyzerV2) buildV2Runner() error {
 	ctx := context.Background()
-
-	chatModel, err := openai.NewChatModel(ctx, &openai.ChatModelConfig{
-		APIKey:  v2.cfg.LLM.APIKey,
-		BaseURL: v2.cfg.LLM.BaseURL,
-		Model:   v2.cfg.LLM.Model,
-	})
-	if err != nil {
-		return fmt.Errorf("failed to create chat model: %w", err)
-	}
-
-	// Initialize tools.
-	promTool, err := tools.NewPrometheusQueryTool()
-	if err != nil {
-		return fmt.Errorf("failed to create prometheus query tool: %w", err)
-	}
-
-	k8sTool, err := tools.NewKubernetesQueryTool()
-	if err != nil {
-		return fmt.Errorf("failed to create kubernetes query tool: %w", err)
-	}
-
-	runbookTool, err := tools.NewRunbookLookupTool()
-	if err != nil {
-		return fmt.Errorf("failed to create runbook lookup tool: %w", err)
-	}
 
 	ragTool, err := rag.NewRetrieverTool(v2.retriever)
 	if err != nil {
 		return fmt.Errorf("failed to create RAG retriever tool: %w", err)
 	}
 
-	allTools := []tool.BaseTool{promTool, k8sTool, runbookTool, ragTool}
+	allTools := make([]tool.BaseTool, 0, len(v2.baseTools)+1)
+	allTools = append(allTools, v2.baseTools...)
+	allTools = append(allTools, ragTool)
 
-	agent, err := adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{
-		Name:        "alert_analyzer_v2",
-		Description: "SRE alert analysis agent with RAG and multi-turn support",
-		Instruction: analysisInstruction + "\n\n## 历史案例检索\n使用 search_historical_cases 工具检索相似的历史告警和故障案例，参考过去的根因分析和处置方案。",
-		Model:       chatModel,
-		ToolsConfig: adk.ToolsConfig{
-			ToolsNodeConfig: compose.ToolsNodeConfig{
-				Tools: allTools,
-			},
-		},
-	})
+	instruction := buildSystemInstruction(
+		v2.cfg,
+		"## 历史案例检索\n使用 search_historical_cases 工具检索相似的历史告警和故障案例，参考过去的根因分析和处置方案。",
+	)
+
+	runner, err := newChatModelRunner(
+		ctx,
+		"alert_analyzer_v2",
+		"SRE alert analysis agent with RAG and multi-turn support",
+		instruction,
+		v2.chatModel,
+		allTools,
+	)
 	if err != nil {
 		return fmt.Errorf("failed to create V2 chat model agent: %w", err)
 	}
 
-	v2.runner = adk.NewRunner(ctx, adk.RunnerConfig{Agent: agent})
+	v2.runner = runner
 	return nil
+}
+
+// chatRunner safely resolves the ADK runner for multi-turn chat without an
+// unchecked concrete type assertion.
+func (v2 *AlertAnalyzerV2) chatRunner() (*adk.Runner, error) {
+	if v2.runner != nil {
+		return v2.runner, nil
+	}
+	if rp, ok := v2.base.(runnerProvider); ok && rp.getRunner() != nil {
+		return rp.getRunner(), nil
+	}
+	return nil, fmt.Errorf("chat runner not available for configured base analyzer")
+}
+
+// getOrCreateSession loads an existing session or creates a new one when
+// sessionID is empty or not yet present in the store.
+func (v2 *AlertAnalyzerV2) getOrCreateSession(ctx context.Context, sessionID string) (*session.Session, error) {
+	alertID := session.AlertIDFromContext(ctx)
+
+	if sessionID == "" {
+		return v2.sessionStore.Create(ctx, session.NewSession(alertID))
+	}
+
+	if err := session.ValidateSessionID(sessionID); err != nil {
+		return nil, err
+	}
+
+	sess, err := v2.sessionStore.Get(ctx, sessionID)
+	if err == nil {
+		return sess, nil
+	}
+
+	if errors.Is(err, session.ErrSessionNotFound) {
+		newSess := session.NewSession(alertID)
+		newSess.ID = sessionID
+		return v2.sessionStore.Create(ctx, newSess)
+	}
+
+	return nil, fmt.Errorf("failed to get session: %w", err)
 }
 
 // AnalyzeWithRAG performs analysis with RAG enhancement.
@@ -263,27 +378,15 @@ func (v2 *AlertAnalyzerV2) AnalyzeWithRAG(ctx context.Context, alert model.Alert
 	prompt += "\n\n请先使用 search_historical_cases 工具检索相似的历史案例，然后结合历史信息进行分析。"
 
 	// Run V2 agent.
-	events := v2.runner.Run(ctx, []adk.Message{{
-		Role:    "user",
-		Content: prompt,
-	}})
+	events := v2.runner.Run(ctx, []adk.Message{schema.UserMessage(prompt)})
 
-	var lastContent string
-	for {
-		event, ok := events.Next()
-		if !ok {
-			break
-		}
-		if event.Output != nil && event.Output.MessageOutput != nil {
-			msg, err := event.Output.MessageOutput.GetMessage()
-			if err == nil && msg.Content != "" {
-				lastContent = msg.Content
-			}
-		}
-	}
-
-	if lastContent == "" {
-		return nil, fmt.Errorf("V2 agent returned empty response")
+	lastContent, err := collectAgentResponse(ctx, events)
+	if err != nil {
+		v2.logger.Warn("V2 RAG agent execution failed",
+			zap.String("alert_name", alert.AlertName),
+			zap.Error(err),
+		)
+		return nil, fmt.Errorf("V2 RAG analysis failed for alert %s: %w", alert.AlertName, err)
 	}
 
 	result, err := parseAnalysisResponse(lastContent)
@@ -309,10 +412,17 @@ func (v2 *AlertAnalyzerV2) AnalyzeWithRAG(ctx context.Context, alert model.Alert
 	return result, nil
 }
 
-// Chat continues a multi-turn conversation about an alert.
-func (v2 *AlertAnalyzerV2) Chat(ctx context.Context, sessionID string, userMessage string) (*model.AnalysisResult, string, error) {
+// Chat continues a multi-turn conversation or creates a new session when
+// sessionID is empty. Natural-language replies are always returned in
+// ChatResponse.Reply, while structured JSON answers also populate Analysis.
+func (v2 *AlertAnalyzerV2) Chat(ctx context.Context, sessionID string, userMessage string) (*model.ChatResponse, error) {
 	if v2.sessionStore == nil {
-		return nil, "", fmt.Errorf("session store not enabled")
+		return nil, fmt.Errorf("session store not enabled")
+	}
+
+	runner, err := v2.chatRunner()
+	if err != nil {
+		return nil, err
 	}
 
 	v2.logger.Info("processing chat message",
@@ -320,70 +430,60 @@ func (v2 *AlertAnalyzerV2) Chat(ctx context.Context, sessionID string, userMessa
 		zap.Int("message_length", len(userMessage)),
 	)
 
-	// Get or create session.
-	sess, err := v2.sessionStore.Get(ctx, sessionID)
+	// Get existing session or create a new one.
+	sess, err := v2.getOrCreateSession(ctx, sessionID)
 	if err != nil {
-		return nil, "", fmt.Errorf("failed to get session: %w", err)
+		return nil, err
 	}
 
-	// Add user message.
+	// Add user message and prepare full conversation history for the agent.
 	sess.AddUserMessage(userMessage)
-
-	// Build conversation history for the agent.
+	userMsg := sess.Messages[len(sess.Messages)-1]
 	messages := sess.ToEinoMessages()
 
-	// Run agent with conversation history.
-	var runner *adk.Runner
-	if v2.runner != nil {
-		runner = v2.runner
-	} else {
-		runner = v2.base.(*AlertAnalyzer).runner
+	chatTimeout := 120 * time.Second
+	if v2.cfg != nil && v2.cfg.Server.Timeout > 0 {
+		chatTimeout = v2.cfg.Server.Timeout
+	}
+	runCtx, cancel := context.WithTimeout(ctx, chatTimeout)
+	defer cancel()
+
+	events := runner.Run(runCtx, messages)
+
+	reply, err := collectAgentResponse(runCtx, events)
+	if err != nil {
+		return nil, fmt.Errorf("chat agent failed: %w", err)
 	}
 
-	events := runner.Run(ctx, messages)
+	// Add assistant response to session and persist both messages.
+	sess.AddAssistantMessage(reply)
+	assistantMsg := sess.Messages[len(sess.Messages)-1]
 
-	var lastContent string
-	for {
-		event, ok := events.Next()
-		if !ok {
-			break
-		}
-		if event.Output != nil && event.Output.MessageOutput != nil {
-			msg, err := event.Output.MessageOutput.GetMessage()
-			if err == nil && msg.Content != "" {
-				lastContent = msg.Content
-			}
-		}
+	if err := v2.sessionStore.Append(ctx, sess.ID, userMsg); err != nil {
+		return nil, fmt.Errorf("failed to persist user message: %w", err)
+	}
+	if err := v2.sessionStore.Append(ctx, sess.ID, assistantMsg); err != nil {
+		return nil, fmt.Errorf("failed to persist assistant message: %w", err)
 	}
 
-	if lastContent == "" {
-		return nil, sessionID, fmt.Errorf("agent returned empty response")
-	}
-
-	// Add assistant response to session.
-	sess.AddAssistantMessage(lastContent)
-
-	// Save session by appending messages.
-	for _, msg := range sess.Messages[len(sess.Messages)-2:] {
-		if err := v2.sessionStore.Append(ctx, sess.ID, msg); err != nil {
-			v2.logger.Warn("failed to append to session", zap.Error(err))
-		}
-	}
-
-	// Try to parse as analysis result.
-	var result *model.AnalysisResult
-	parsed, err := parseAnalysisResponse(lastContent)
-	if err == nil {
-		result = parsed
-		result.AnalysisTime = time.Now()
+	// Opportunistically parse structured analysis JSON if present; preserve Reply regardless.
+	var analysis *model.AnalysisResult
+	if parsed, parseErr := parseAnalysisResponse(reply); parseErr == nil {
+		parsed.AnalysisTime = time.Now()
+		parsed.RawLLMOutput = reply
+		analysis = parsed
 	}
 
 	v2.logger.Info("chat response complete",
-		zap.String("session_id", sessionID),
-		zap.Int("response_length", len(lastContent)),
+		zap.String("session_id", sess.ID),
+		zap.Int("response_length", len(reply)),
 	)
 
-	return result, sessionID, nil
+	return &model.ChatResponse{
+		SessionID: sess.ID,
+		Reply:     reply,
+		Analysis:  analysis,
+	}, nil
 }
 
 // AnalyzeBatch processes multiple alerts with aggregation.

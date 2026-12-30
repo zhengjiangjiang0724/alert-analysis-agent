@@ -35,14 +35,24 @@ type AlertGroup struct {
 
 // AnalysisResult holds the output of an AI-driven alert analysis.
 type AnalysisResult struct {
-	Alert              *Alert   `json:"alert"`
-	SeverityAssessment string   `json:"severityAssessment"`
-	RootCauseHypothesis string  `json:"rootCauseHypothesis"`
-	RelatedMetrics     []string `json:"relatedMetrics"`
-	SuggestedActions   []string `json:"suggestedActions"`
-	ConfidenceScore    float64  `json:"confidenceScore"`
-	AnalysisTime       time.Time `json:"analysisTime"`
-	RawLLMOutput       string   `json:"rawLLMOutput"`
+	Alert               *Alert    `json:"alert"`
+	SeverityAssessment  string    `json:"severityAssessment"`
+	RootCauseHypothesis string    `json:"rootCauseHypothesis"`
+	RelatedMetrics      []string  `json:"relatedMetrics"`
+	SuggestedActions    []string  `json:"suggestedActions"`
+	ConfidenceScore     float64   `json:"confidenceScore"`
+	AnalysisTime        time.Time `json:"analysisTime"`
+	RawLLMOutput        string    `json:"rawLLMOutput"`
+}
+
+// ChatResponse holds the result of a multi-turn chat interaction.
+// Reply always preserves the assistant's text answer (including natural-language
+// follow-up answers), while Analysis is populated when the reply contains
+// structured analysis JSON.
+type ChatResponse struct {
+	SessionID string          `json:"session_id"`
+	Reply     string          `json:"reply"`
+	Analysis  *AnalysisResult `json:"analysis,omitempty"`
 }
 
 // ---------------------------------------------------------------------------
@@ -51,16 +61,16 @@ type AnalysisResult struct {
 
 // AlertmanagerPayload represents the top-level JSON body from an Alertmanager webhook.
 type AlertmanagerPayload struct {
-	Version           string                 `json:"version"`
-	GroupKey          string                 `json:"groupKey"`
-	Truncated         int                    `json:"truncated"`
-	Status            string                 `json:"status"`
-	Receiver          string                 `json:"receiver"`
-	GroupLabels       map[string]string      `json:"groupLabels"`
-	CommonLabels      map[string]string      `json:"commonLabels"`
-	CommonAnnotations map[string]string      `json:"commonAnnotations"`
-	ExternalURL       string                 `json:"externalURL"`
-	Alerts            []AlertmanagerAlert    `json:"alerts"`
+	Version           string              `json:"version"`
+	GroupKey          string              `json:"groupKey"`
+	Truncated         int                 `json:"truncated"`
+	Status            string              `json:"status"`
+	Receiver          string              `json:"receiver"`
+	GroupLabels       map[string]string   `json:"groupLabels"`
+	CommonLabels      map[string]string   `json:"commonLabels"`
+	CommonAnnotations map[string]string   `json:"commonAnnotations"`
+	ExternalURL       string              `json:"externalURL"`
+	Alerts            []AlertmanagerAlert `json:"alerts"`
 }
 
 // AlertmanagerAlert represents a single alert inside the Alertmanager webhook payload.

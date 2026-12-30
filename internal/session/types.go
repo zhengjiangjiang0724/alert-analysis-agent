@@ -5,8 +5,29 @@ package session
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"regexp"
 	"time"
 )
+
+// Sentinel errors returned by session Store implementations.
+var (
+	ErrInvalidSessionID = errors.New("invalid session ID")
+	ErrSessionNotFound  = errors.New("session not found")
+	ErrSessionExpired   = errors.New("session expired")
+)
+
+var validSessionIDPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+
+// ValidateSessionID ensures id contains only safe characters and cannot escape
+// directory boundaries (rejecting empty strings, "..", "/", "\", null bytes, etc.).
+func ValidateSessionID(id string) error {
+	if !validSessionIDPattern.MatchString(id) {
+		return fmt.Errorf("%w: must match ^[a-zA-Z0-9_-]{1,64}$", ErrInvalidSessionID)
+	}
+	return nil
+}
 
 // Role constants for message senders.
 const (
@@ -17,7 +38,7 @@ const (
 
 // Session represents a multi-turn conversation tied to a specific alert.
 type Session struct {
-	// ID is a unique identifier for this session (UUID).
+	// ID is a unique identifier for this session (UUID/hex).
 	ID string `json:"id"`
 
 	// AlertID links the session to a specific alert being analyzed.

@@ -8,11 +8,18 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/components/tool/utils"
 )
+
+// PrometheusConfig holds connection parameters injected into the Prometheus tool.
+type PrometheusConfig struct {
+	Address string
+	Timeout time.Duration
+}
 
 // prometheusQueryInput defines the input parameters for Prometheus queries.
 type prometheusQueryInput struct {
@@ -31,33 +38,49 @@ type prometheusResponse struct {
 	Error     string `json:"error,omitempty"`
 }
 
-// NewPrometheusQueryTool creates a tool that queries the Prometheus HTTP API.
+// NewPrometheusQueryTool creates a Prometheus query tool using default/env configuration.
 func NewPrometheusQueryTool() (tool.BaseTool, error) {
+	return NewPrometheusQueryToolWithConfig(PrometheusConfig{})
+}
+
+// NewPrometheusQueryToolWithConfig creates a Prometheus query tool configured via
+// explicit dependency injection.
+func NewPrometheusQueryToolWithConfig(cfg PrometheusConfig) (tool.BaseTool, error) {
+	promURL := strings.TrimRight(strings.TrimSpace(cfg.Address), "/")
+	if promURL == "" {
+		promURL = strings.TrimRight(strings.TrimSpace(os.Getenv("PROMETHEUS_URL")), "/")
+	}
+	if promURL == "" {
+		promURL = "http://localhost:9090"
+	}
+
+	timeout := cfg.Timeout
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+
+	client := &http.Client{
+		Timeout: timeout,
+	}
+
 	return utils.InferTool(
 		"prometheus_query",
 		"Execute a PromQL instant query against Prometheus and return the results as JSON. Use this to fetch metrics data for alert analysis.",
-		prometheusQueryHandler,
+		func(ctx context.Context, input *prometheusQueryInput) (string, error) {
+			return executePrometheusQuery(ctx, client, promURL, input)
+		},
 	)
 }
 
-func prometheusQueryHandler(ctx context.Context, input *prometheusQueryInput) (string, error) {
-	if input.Query == "" {
+func executePrometheusQuery(ctx context.Context, client *http.Client, promURL string, input *prometheusQueryInput) (string, error) {
+	if input == nil || input.Query == "" {
 		return "", fmt.Errorf("query parameter is required")
-	}
-
-	promURL := os.Getenv("PROMETHEUS_URL")
-	if promURL == "" {
-		promURL = "http://localhost:9090"
 	}
 
 	params := url.Values{}
 	params.Set("query", input.Query)
 	if input.Time != "" {
 		params.Set("time", input.Time)
-	}
-
-	client := &http.Client{
-		Timeout: 30 * time.Second,
 	}
 
 	reqURL := fmt.Sprintf("%s/api/v1/query?%s", promURL, params.Encode())

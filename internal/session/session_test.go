@@ -2,8 +2,11 @@ package session
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -567,4 +570,128 @@ func TestGenerateID(t *testing.T) {
 
 	assert.Len(t, id1, 32, "hex-encoded 16 bytes should be 32 chars")
 	assert.NotEqual(t, id1, id2, "IDs should be unique")
+}
+
+// ---------------------------------------------------------------------------
+// FileStore security, index persistence & concurrency tests (Slice 1)
+// ---------------------------------------------------------------------------
+
+func TestFileStoreRejectsPathTraversal(t *testing.T) {
+	parentDir := t.TempDir()
+	storeDir := filepath.Join(parentDir, "sessions")
+	store, err := NewFileStore(storeDir)
+	require.NoError(t, err)
+
+	ctx := context.Background()
+	maliciousIDs := []string{
+		"../foo",
+		"..%2Ffoo",
+		"/etc/passwd",
+		"a/b",
+		`a\b`,
+		"",
+		".",
+		"..",
+		"foo\x00bar",
+		"bad.id",
+		strings.Repeat("a", 65),
+	}
+
+	for _, id := range maliciousIDs {
+		t.Run(fmt.Sprintf("id=%q", id), func(t *testing.T) {
+			if id != "" {
+				_, err := store.Create(ctx, &Session{ID: id, AlertID: "a1"})
+				assert.ErrorIs(t, err, ErrInvalidSessionID, "Create must reject %q", id)
+			}
+
+			_, err := store.Get(ctx, id)
+			assert.ErrorIs(t, err, ErrInvalidSessionID, "Get must reject %q", id)
+
+			err = store.Append(ctx, id, Message{Role: RoleUser, Content: "hi"})
+			assert.ErrorIs(t, err, ErrInvalidSessionID, "Append must reject %q", id)
+
+			err = store.Delete(ctx, id)
+			assert.ErrorIs(t, err, ErrInvalidSessionID, "Delete must reject %q", id)
+		})
+	}
+
+	// Ensure no file escaped into parentDir.
+	_, statErr := os.Stat(filepath.Join(parentDir, "foo.json"))
+	assert.True(t, os.IsNotExist(statErr), "no file may be written outside store directory")
+}
+
+func TestFileStoreCreatePersistsIndexAcrossReopen(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+
+	// First store creates session 1 and persists index.json.
+	store1, err := NewFileStore(dir)
+	require.NoError(t, err)
+	s1, err := store1.Create(ctx, NewSession("alert-persist"))
+	require.NoError(t, err)
+
+	// Reopen store (loads existing non-empty index.json), then create session 2.
+	// Previously, Create wrote index.json BEFORE addToIndex, so s2 was lost on reopen!
+	store2, err := NewFileStore(dir)
+	require.NoError(t, err)
+	s2, err := store2.Create(ctx, NewSession("alert-persist"))
+	require.NoError(t, err)
+
+	// Reopen store again and verify BOTH sessions are present in List().
+	store3, err := NewFileStore(dir)
+	require.NoError(t, err)
+	listed, err := store3.List(ctx, "alert-persist")
+	require.NoError(t, err)
+	require.Len(t, listed, 2, "both sessions created across reopens must be persisted in index.json")
+
+	ids := map[string]bool{listed[0].ID: true, listed[1].ID: true}
+	assert.True(t, ids[s1.ID])
+	assert.True(t, ids[s2.ID])
+}
+
+func TestFileStoreConcurrentCreateListDeleteRace(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewFileStore(dir)
+	require.NoError(t, err)
+
+	ctx := context.Background()
+	const workers = 6
+	const iterations = 15
+
+	var wg sync.WaitGroup
+	wg.Add(workers * 2)
+
+	// Concurrent writers (Create + Append + Delete).
+	for w := 0; w < workers; w++ {
+		go func(workerID int) {
+			defer wg.Done()
+			for i := 0; i < iterations; i++ {
+				s, createErr := store.Create(ctx, NewSession("alert-race"))
+				if !assert.NoError(t, createErr) {
+					return
+				}
+				_ = store.Append(ctx, s.ID, Message{
+					Role:      RoleUser,
+					Content:   fmt.Sprintf("w%d-i%d", workerID, i),
+					Timestamp: time.Now().UTC(),
+				})
+				if i%3 == 0 {
+					_ = store.Delete(ctx, s.ID)
+				}
+			}
+		}(w)
+	}
+
+	// Concurrent readers (List).
+	for r := 0; r < workers; r++ {
+		go func() {
+			defer wg.Done()
+			for i := 0; i < iterations; i++ {
+				_, listErr := store.List(ctx, "alert-race")
+				assert.NoError(t, listErr)
+			}
+		}()
+	}
+
+	wg.Wait()
 }

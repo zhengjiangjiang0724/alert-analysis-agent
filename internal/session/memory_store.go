@@ -13,8 +13,8 @@ import (
 
 // Default configuration values for MemoryStore.
 const (
-	DefaultTTL         = 24 * time.Hour
-	DefaultMaxSessions = 1000
+	DefaultTTL             = 24 * time.Hour
+	DefaultMaxSessions     = 1000
 	DefaultCleanupInterval = 5 * time.Minute
 )
 
@@ -29,9 +29,9 @@ type MemoryStore struct {
 	stopCh   chan struct{}
 
 	// Metrics
-	createsTotal  int64
-	deletesTotal  int64
-	expiredTotal  int64
+	createsTotal int64
+	deletesTotal int64
+	expiredTotal int64
 }
 
 // MemoryStoreOption is a functional option for configuring MemoryStore.
@@ -98,9 +98,11 @@ func (ms *MemoryStore) Create(ctx context.Context, s *Session) (*Session, error)
 		ms.evictOldest()
 	}
 
-	// Assign ID if not already set.
+	// Assign ID if not already set; otherwise validate caller-provided ID.
 	if s.ID == "" {
 		s.ID = generateID()
+	} else if err := ValidateSessionID(s.ID); err != nil {
+		return nil, err
 	}
 
 	now := time.Now().UTC()
@@ -132,17 +134,21 @@ func (ms *MemoryStore) Create(ctx context.Context, s *Session) (*Session, error)
 
 // Get retrieves a session by ID from memory.
 func (ms *MemoryStore) Get(ctx context.Context, id string) (*Session, error) {
+	if err := ValidateSessionID(id); err != nil {
+		return nil, err
+	}
+
 	ms.mu.RLock()
 	defer ms.mu.RUnlock()
 
 	s, ok := ms.sessions[id]
 	if !ok {
-		return nil, fmt.Errorf("session not found: %s", id)
+		return nil, fmt.Errorf("%w: %s", ErrSessionNotFound, id)
 	}
 
 	// Check TTL expiration.
 	if ms.isExpired(s) {
-		return nil, fmt.Errorf("session expired: %s", id)
+		return nil, fmt.Errorf("%w: %s", ErrSessionExpired, id)
 	}
 
 	return copySession(s), nil
@@ -150,16 +156,20 @@ func (ms *MemoryStore) Get(ctx context.Context, id string) (*Session, error) {
 
 // Append adds a message to an existing session in memory.
 func (ms *MemoryStore) Append(ctx context.Context, id string, msg Message) error {
+	if err := ValidateSessionID(id); err != nil {
+		return err
+	}
+
 	ms.mu.Lock()
 	defer ms.mu.Unlock()
 
 	s, ok := ms.sessions[id]
 	if !ok {
-		return fmt.Errorf("session not found: %s", id)
+		return fmt.Errorf("%w: %s", ErrSessionNotFound, id)
 	}
 
 	if ms.isExpired(s) {
-		return fmt.Errorf("session expired: %s", id)
+		return fmt.Errorf("%w: %s", ErrSessionExpired, id)
 	}
 
 	s.Messages = append(s.Messages, msg)
@@ -191,11 +201,15 @@ func (ms *MemoryStore) List(ctx context.Context, alertID string) ([]Session, err
 
 // Delete removes a session by ID from memory.
 func (ms *MemoryStore) Delete(ctx context.Context, id string) error {
+	if err := ValidateSessionID(id); err != nil {
+		return err
+	}
+
 	ms.mu.Lock()
 	defer ms.mu.Unlock()
 
 	if _, ok := ms.sessions[id]; !ok {
-		return fmt.Errorf("session not found: %s", id)
+		return fmt.Errorf("%w: %s", ErrSessionNotFound, id)
 	}
 
 	delete(ms.sessions, id)

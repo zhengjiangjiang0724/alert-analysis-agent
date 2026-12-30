@@ -1,16 +1,23 @@
 // Package server implements the HTTP API for the alert analysis agent.
 // It exposes webhook ingestion, direct analysis, health, and metrics endpoints
 // using the Gin framework with structured logging (zap), request tracing,
-// timeout enforcement, and body-size limits.
+// authentication, webhook signature verification, timeout enforcement, and
+// body-size limits.
 package server
 
 import (
+	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -40,9 +47,8 @@ type V2Analyzer interface {
 	Analyzer
 	// AnalyzeWithRAG performs analysis enhanced with historical case retrieval.
 	AnalyzeWithRAG(ctx context.Context, alert model.Alert) (*model.AnalysisResult, error)
-	// Chat continues a multi-turn conversation about an alert, returning the
-	// analysis result and the session ID (which may be new if sessionID was empty).
-	Chat(ctx context.Context, sessionID string, message string) (*model.AnalysisResult, string, error)
+	// Chat continues (or creates when sessionID is empty) a multi-turn conversation.
+	Chat(ctx context.Context, sessionID string, message string) (*model.ChatResponse, error)
 	// AnalyzeBatch processes multiple alerts with aggregation and storm detection.
 	AnalyzeBatch(ctx context.Context, alerts []model.Alert) ([]model.AnalysisResult, []aggregator.AlertGroup, error)
 	// Notify sends analysis results to configured notification channels.
@@ -53,10 +59,27 @@ type V2Analyzer interface {
 // Configuration
 // ---------------------------------------------------------------------------
 
+// AuthConfig controls authentication for /api/* routes.
+type AuthConfig struct {
+	Enabled bool
+	APIKey  string
+}
+
+// WebhookAuthConfig controls verification for Alertmanager webhook requests.
+type WebhookAuthConfig struct {
+	Enabled      bool
+	SharedSecret string
+}
+
 // Config holds tunable server parameters.
 type Config struct {
+	// Addr overrides the listen address (e.g. "127.0.0.1:8080" or ":8080").
+	// When empty, ":" + Port is used.
+	Addr string
 	// Port the HTTP server listens on (e.g. "8080").
 	Port string
+	// WebhookPath is the Alertmanager webhook path (default "/webhook/alertmanager").
+	WebhookPath string
 	// ReadTimeout is the maximum duration for reading the entire request.
 	ReadTimeout time.Duration
 	// WriteTimeout is the maximum duration before timing out writes of the response.
@@ -67,12 +90,18 @@ type Config struct {
 	MaxBodyBytes int64
 	// AnalysisTimeout is the per-request deadline passed to the Analyzer.
 	AnalysisTimeout time.Duration
+	// Auth configures /api/* Bearer / X-API-Key authentication.
+	Auth AuthConfig
+	// WebhookAuth configures /webhook/alertmanager HMAC-SHA256 / Bearer verification.
+	WebhookAuth WebhookAuthConfig
 }
 
 // DefaultConfig returns a Config populated with sensible production defaults.
 func DefaultConfig() Config {
 	return Config{
+		Addr:            ":8080",
 		Port:            "8080",
+		WebhookPath:     "/webhook/alertmanager",
 		ReadTimeout:     15 * time.Second,
 		WriteTimeout:    60 * time.Second,
 		ShutdownTimeout: 30 * time.Second,
@@ -96,56 +125,69 @@ type Server struct {
 	httpSrv      *http.Server
 }
 
-// New constructs a fully-wired Server. The Analyzer and logger must be non-nil.
+// New constructs a fully-wired V1 Server. The Analyzer and logger must be non-nil.
 func New(analyzer Analyzer, logger *zap.Logger, cfg Config) *Server {
-	if cfg.Port == "" {
-		cfg = DefaultConfig()
-	}
-
-	gin.SetMode(gin.ReleaseMode)
-	engine := gin.New()
-
-	s := &Server{
-		engine:   engine,
-		analyzer: analyzer,
-		logger:   logger,
-		config:   cfg,
-	}
-
-	// Global middleware (order matters).
-	engine.Use(
-		s.recoveryMiddleware(),
-		s.requestIDMiddleware(),
-		s.zapLoggerMiddleware(),
-		s.bodySizeLimitMiddleware(),
-	)
-
-	// Routes.
-	engine.POST("/webhook/alertmanager", s.handleAlertmanagerWebhook)
-	engine.POST("/api/analyze", s.handleAnalyze)
-	engine.GET("/health", s.handleHealth)
-	engine.GET("/metrics", s.handleMetrics)
-
-	return s
+	return NewV2(analyzer, nil, nil, logger, cfg)
 }
 
-// NewV2 constructs a Server with both V1 and V2 endpoints. When v2Analyzer is
-// non-nil, the V2 routes (analyze/v2, analyze/batch, chat, sessions) are
-// registered. The base Analyzer and logger must always be non-nil.
-func NewV2(analyzer Analyzer, v2Analyzer V2Analyzer, logger *zap.Logger, cfg Config) *Server {
-	if cfg.Port == "" {
-		cfg = DefaultConfig()
+// NewV2 constructs a Server with both V1 and optional V2 endpoints, wiring the
+// shared session.Store so /api/sessions/:alert_id and /api/chat operate on the
+// same backing store.
+func NewV2(analyzer Analyzer, v2Analyzer V2Analyzer, sessionStore session.Store, logger *zap.Logger, cfg Config) *Server {
+	defaults := DefaultConfig()
+	if cfg.Addr == "" && cfg.Port == "" {
+		cfg.Addr = defaults.Addr
+		cfg.Port = defaults.Port
+	}
+	if cfg.WebhookPath == "" {
+		cfg.WebhookPath = defaults.WebhookPath
+	}
+	if cfg.ReadTimeout <= 0 {
+		cfg.ReadTimeout = defaults.ReadTimeout
+	}
+	if cfg.WriteTimeout <= 0 {
+		cfg.WriteTimeout = defaults.WriteTimeout
+	}
+	if cfg.ShutdownTimeout <= 0 {
+		cfg.ShutdownTimeout = defaults.ShutdownTimeout
+	}
+	if cfg.MaxBodyBytes <= 0 {
+		cfg.MaxBodyBytes = defaults.MaxBodyBytes
+	}
+	if cfg.AnalysisTimeout <= 0 {
+		cfg.AnalysisTimeout = defaults.AnalysisTimeout
+	}
+
+	if logger == nil {
+		logger = zap.NewNop()
+	}
+
+	if !cfg.Auth.Enabled {
+		logger.Warn("HTTP API authentication is disabled (server.auth.enabled=false); do not expose to untrusted networks")
+	} else if strings.TrimSpace(cfg.Auth.APIKey) == "" {
+		logger.Error("HTTP API authentication is enabled with an empty api_key; /api/* routes will fail closed")
+	}
+
+	if !cfg.WebhookAuth.Enabled {
+		logger.Warn("Alertmanager webhook verification is disabled (server.webhook_auth.enabled=false)")
+	} else if strings.TrimSpace(cfg.WebhookAuth.SharedSecret) == "" {
+		logger.Error("Alertmanager webhook verification is enabled with an empty shared_secret; webhook route will fail closed")
 	}
 
 	gin.SetMode(gin.ReleaseMode)
 	engine := gin.New()
+	// Keep raw path matching enabled so URL-encoded traversal segments (e.g. ..%2Ffoo)
+	// reach parameter validation and are explicitly rejected with HTTP 400.
+	engine.UseRawPath = true
+	engine.UnescapePathValues = true
 
 	s := &Server{
-		engine:     engine,
-		analyzer:   analyzer,
-		v2Analyzer: v2Analyzer,
-		logger:     logger,
-		config:     cfg,
+		engine:       engine,
+		analyzer:     analyzer,
+		v2Analyzer:   v2Analyzer,
+		sessionStore: sessionStore,
+		logger:       logger,
+		config:       cfg,
 	}
 
 	// Global middleware (order matters).
@@ -156,29 +198,45 @@ func NewV2(analyzer Analyzer, v2Analyzer V2Analyzer, logger *zap.Logger, cfg Con
 		s.bodySizeLimitMiddleware(),
 	)
 
-	// V1 routes (always registered).
-	engine.POST("/webhook/alertmanager", s.handleAlertmanagerWebhook)
-	engine.POST("/api/analyze", s.handleAnalyze)
+	// Unauthenticated liveness and metrics endpoints.
 	engine.GET("/health", s.handleHealth)
 	engine.GET("/metrics", s.handleMetrics)
+
+	// Webhook endpoint with dedicated verification middleware.
+	engine.POST(cfg.WebhookPath, s.webhookAuthMiddleware(), s.handleAlertmanagerWebhook)
+
+	// Protected /api/* group.
+	api := engine.Group("/api", s.apiAuthMiddleware())
+	api.POST("/analyze", s.handleAnalyze)
 
 	// V2 routes (only when v2Analyzer is provided).
 	if v2Analyzer != nil {
 		logger.Info("registering V2 endpoints")
-		engine.POST("/api/analyze/v2", s.handleAnalyzeV2)
-		engine.POST("/api/analyze/batch", s.handleAnalyzeBatch)
-		engine.POST("/api/chat/:session_id", s.handleChat)
-		engine.GET("/api/sessions/:alert_id", s.handleListSessions)
+		api.POST("/analyze/v2", s.handleAnalyzeV2)
+		api.POST("/analyze/batch", s.handleAnalyzeBatch)
+		api.POST("/chat", s.handleChat)
+		api.POST("/chat/:session_id", s.handleChat)
+		api.GET("/sessions/:alert_id", s.handleListSessions)
 	}
 
 	return s
+}
+
+// Handler returns the underlying http.Handler (useful for httptest).
+func (s *Server) Handler() http.Handler {
+	return s.engine
 }
 
 // Run starts the HTTP server and blocks until it is shut down.
 // It returns only on error or after a graceful shutdown.
 func (s *Server) Run() error {
+	addr := s.config.Addr
+	if addr == "" {
+		addr = ":" + s.config.Port
+	}
+
 	s.httpSrv = &http.Server{
-		Addr:         ":" + s.config.Port,
+		Addr:         addr,
 		Handler:      s.engine,
 		ReadTimeout:  s.config.ReadTimeout,
 		WriteTimeout: s.config.WriteTimeout,
@@ -218,7 +276,6 @@ func (s *Server) handleAlertmanagerWebhook(c *gin.Context) {
 		)
 		c.JSON(http.StatusBadRequest, gin.H{
 			"error":      "failed to read request body",
-			"details":    err.Error(),
 			"request_id": requestID(c),
 		})
 		return
@@ -232,7 +289,6 @@ func (s *Server) handleAlertmanagerWebhook(c *gin.Context) {
 		)
 		c.JSON(http.StatusBadRequest, gin.H{
 			"error":      "invalid alertmanager payload",
-			"details":    err.Error(),
 			"request_id": requestID(c),
 		})
 		return
@@ -246,7 +302,6 @@ func (s *Server) handleAlertmanagerWebhook(c *gin.Context) {
 		)
 		c.JSON(http.StatusBadRequest, gin.H{
 			"error":      "failed to convert alerts",
-			"details":    err.Error(),
 			"request_id": requestID(c),
 		})
 		return
@@ -272,9 +327,10 @@ func (s *Server) handleAlertmanagerWebhook(c *gin.Context) {
 				zap.String("alert", alerts[i].AlertName),
 				zap.String("fingerprint", alerts[i].Fingerprint),
 				zap.Error(err),
+				zap.String("request_id", requestID(c)),
 			)
-			analysisErrors = append(analysisErrors, fmt.Sprintf("alert %q (fp=%s): %v",
-				alerts[i].AlertName, alerts[i].Fingerprint, err))
+			// Never expose raw internal err.Error() to callers.
+			analysisErrors = append(analysisErrors, fmt.Sprintf("alert %q analysis failed", alerts[i].AlertName))
 			continue
 		}
 		results = append(results, result)
@@ -304,7 +360,6 @@ func (s *Server) handleAnalyze(c *gin.Context) {
 		)
 		c.JSON(http.StatusBadRequest, gin.H{
 			"error":      "invalid alert JSON",
-			"details":    err.Error(),
 			"request_id": requestID(c),
 		})
 		return
@@ -330,7 +385,6 @@ func (s *Server) handleAnalyze(c *gin.Context) {
 		)
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"error":      "analysis failed",
-			"details":    err.Error(),
 			"request_id": requestID(c),
 		})
 		return
@@ -360,8 +414,7 @@ func (s *Server) handleMetrics(c *gin.Context) {
 // ---------------------------------------------------------------------------
 
 // handleAnalyzeV2 processes a single alert using the V2 analyzer with optional
-// RAG enhancement and notification. If AnalyzeWithRAG is available it is used;
-// otherwise the base Analyze method is called as a fallback.
+// RAG enhancement and notification.
 func (s *Server) handleAnalyzeV2(c *gin.Context) {
 	if s.v2Analyzer == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{
@@ -379,7 +432,6 @@ func (s *Server) handleAnalyzeV2(c *gin.Context) {
 		)
 		c.JSON(http.StatusBadRequest, gin.H{
 			"error":      "invalid alert JSON",
-			"details":    err.Error(),
 			"request_id": requestID(c),
 		})
 		return
@@ -411,7 +463,6 @@ func (s *Server) handleAnalyzeV2(c *gin.Context) {
 		)
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"error":      "analysis failed",
-			"details":    err.Error(),
 			"request_id": requestID(c),
 		})
 		return
@@ -448,7 +499,6 @@ func (s *Server) handleAnalyzeBatch(c *gin.Context) {
 		)
 		c.JSON(http.StatusBadRequest, gin.H{
 			"error":      "invalid JSON: expected array of alerts",
-			"details":    err.Error(),
 			"request_id": requestID(c),
 		})
 		return
@@ -494,7 +544,6 @@ func (s *Server) handleAnalyzeBatch(c *gin.Context) {
 		)
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"error":      "batch analysis failed",
-			"details":    err.Error(),
 			"request_id": requestID(c),
 		})
 		return
@@ -531,12 +580,15 @@ func (s *Server) handleAnalyzeBatch(c *gin.Context) {
 	})
 }
 
-// chatRequest is the expected JSON body for the chat endpoint.
+// chatRequest is the expected JSON body for POST /api/chat and POST /api/chat/:session_id.
 type chatRequest struct {
+	AlertID string `json:"alert_id,omitempty"`
 	Message string `json:"message" binding:"required"`
 }
 
-// handleChat processes a multi-turn conversation message for a given session.
+// handleChat processes a multi-turn conversation message.
+// For POST /api/chat, session_id is empty and a new session is created.
+// For POST /api/chat/:session_id, session_id is validated strictly before use.
 func (s *Server) handleChat(c *gin.Context) {
 	if s.v2Analyzer == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{
@@ -547,12 +599,19 @@ func (s *Server) handleChat(c *gin.Context) {
 	}
 
 	sessionID := c.Param("session_id")
-	if sessionID == "" {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"error":      "session_id path parameter is required",
-			"request_id": requestID(c),
-		})
-		return
+	if sessionID != "" {
+		if err := session.ValidateSessionID(sessionID); err != nil {
+			s.logger.Warn("rejected invalid session_id",
+				zap.String("session_id", sessionID),
+				zap.Error(err),
+				zap.String("request_id", requestID(c)),
+			)
+			c.JSON(http.StatusBadRequest, gin.H{
+				"error":      "invalid session_id",
+				"request_id": requestID(c),
+			})
+			return
+		}
 	}
 
 	var req chatRequest
@@ -563,7 +622,6 @@ func (s *Server) handleChat(c *gin.Context) {
 		)
 		c.JSON(http.StatusBadRequest, gin.H{
 			"error":      "invalid request: message field is required",
-			"details":    err.Error(),
 			"request_id": requestID(c),
 		})
 		return
@@ -572,14 +630,32 @@ func (s *Server) handleChat(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), s.config.AnalysisTimeout)
 	defer cancel()
 
+	if req.AlertID != "" {
+		ctx = session.ContextWithAlertID(ctx, req.AlertID)
+	}
+
 	s.logger.Info("V2 chat request",
 		zap.String("session_id", sessionID),
+		zap.String("alert_id", req.AlertID),
 		zap.Int("message_length", len(req.Message)),
 		zap.String("request_id", requestID(c)),
 	)
 
-	result, respSessionID, err := s.v2Analyzer.Chat(ctx, sessionID, req.Message)
+	resp, err := s.v2Analyzer.Chat(ctx, sessionID, req.Message)
 	if err != nil {
+		if errors.Is(err, session.ErrInvalidSessionID) {
+			s.logger.Warn("V2 chat rejected invalid session_id",
+				zap.String("session_id", sessionID),
+				zap.Error(err),
+				zap.String("request_id", requestID(c)),
+			)
+			c.JSON(http.StatusBadRequest, gin.H{
+				"error":      "invalid session_id",
+				"request_id": requestID(c),
+			})
+			return
+		}
+
 		s.logger.Error("V2 chat failed",
 			zap.String("session_id", sessionID),
 			zap.Error(err),
@@ -587,18 +663,21 @@ func (s *Server) handleChat(c *gin.Context) {
 		)
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"error":      "chat processing failed",
-			"details":    err.Error(),
 			"session_id": sessionID,
 			"request_id": requestID(c),
 		})
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{
-		"result":     result,
-		"session_id": respSessionID,
+	body := gin.H{
+		"session_id": resp.SessionID,
+		"reply":      resp.Reply,
 		"request_id": requestID(c),
-	})
+	}
+	if resp.Analysis != nil {
+		body["analysis"] = resp.Analysis
+	}
+	c.JSON(http.StatusOK, body)
 }
 
 // handleListSessions returns all conversation sessions associated with a given alert ID.
@@ -633,7 +712,6 @@ func (s *Server) handleListSessions(c *gin.Context) {
 		)
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"error":      "failed to list sessions",
-			"details":    err.Error(),
 			"request_id": requestID(c),
 		})
 		return
@@ -658,6 +736,146 @@ func requestID(c *gin.Context) string {
 	v, _ := c.Get(contextKeyRequestID)
 	s, _ := v.(string)
 	return s
+}
+
+// apiAuthMiddleware protects /api/* routes with constant-time Bearer token or
+// X-API-Key comparison. It fails closed when enabled with an empty APIKey.
+func (s *Server) apiAuthMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if !s.config.Auth.Enabled {
+			c.Next()
+			return
+		}
+
+		expected := s.config.Auth.APIKey
+		if strings.TrimSpace(expected) == "" {
+			s.logger.Error("rejecting API request: auth enabled with empty api_key",
+				zap.String("request_id", requestID(c)),
+			)
+			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{
+				"error":      "authentication misconfigured",
+				"request_id": requestID(c),
+			})
+			return
+		}
+
+		provided := extractBearerToken(c.GetHeader("Authorization"))
+		if provided == "" {
+			provided = strings.TrimSpace(c.GetHeader("X-API-Key"))
+		}
+
+		if provided == "" || !constantTimeEqual(provided, expected) {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
+				"error":      "unauthorized",
+				"request_id": requestID(c),
+			})
+			return
+		}
+
+		c.Next()
+	}
+}
+
+// webhookAuthMiddleware verifies Alertmanager webhook requests using either
+// HMAC-SHA256 (X-Signature-256: sha256=<hex>) or Bearer shared secret with
+// constant-time comparison. It fails closed when enabled with an empty secret.
+func (s *Server) webhookAuthMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if !s.config.WebhookAuth.Enabled {
+			c.Next()
+			return
+		}
+
+		secret := s.config.WebhookAuth.SharedSecret
+		if strings.TrimSpace(secret) == "" {
+			s.logger.Error("rejecting webhook request: webhook auth enabled with empty shared_secret",
+				zap.String("request_id", requestID(c)),
+			)
+			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{
+				"error":      "webhook authentication misconfigured",
+				"request_id": requestID(c),
+			})
+			return
+		}
+
+		if sigHeader := strings.TrimSpace(c.GetHeader("X-Signature-256")); sigHeader != "" {
+			body, err := io.ReadAll(c.Request.Body)
+			if err != nil {
+				s.logger.Warn("failed to read webhook body for signature verification",
+					zap.Error(err),
+					zap.String("request_id", requestID(c)),
+				)
+				c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
+					"error":      "failed to read request body",
+					"request_id": requestID(c),
+				})
+				return
+			}
+			// Restore body so handleAlertmanagerWebhook reads the exact payload.
+			c.Request.Body = io.NopCloser(bytes.NewReader(body))
+
+			if !verifyHMACSHA256(body, secret, sigHeader) {
+				c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
+					"error":      "invalid webhook signature",
+					"request_id": requestID(c),
+				})
+				return
+			}
+
+			c.Next()
+			return
+		}
+
+		if bearer := extractBearerToken(c.GetHeader("Authorization")); bearer != "" {
+			if constantTimeEqual(bearer, secret) {
+				c.Next()
+				return
+			}
+		}
+
+		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
+			"error":      "invalid webhook credentials",
+			"request_id": requestID(c),
+		})
+	}
+}
+
+func extractBearerToken(authHeader string) string {
+	authHeader = strings.TrimSpace(authHeader)
+	if len(authHeader) < 7 {
+		return ""
+	}
+	if !strings.EqualFold(authHeader[:7], "Bearer ") {
+		return ""
+	}
+	return strings.TrimSpace(authHeader[7:])
+}
+
+func constantTimeEqual(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+}
+
+func verifyHMACSHA256(payload []byte, secret, sigHeader string) bool {
+	sigHex := strings.TrimSpace(sigHeader)
+	if strings.HasPrefix(strings.ToLower(sigHex), "sha256=") {
+		sigHex = sigHex[7:]
+	}
+	providedMAC, err := hex.DecodeString(sigHex)
+	if err != nil {
+		return false
+	}
+
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(payload)
+	expectedMAC := mac.Sum(nil)
+
+	if len(providedMAC) != len(expectedMAC) {
+		return false
+	}
+	return subtle.ConstantTimeCompare(providedMAC, expectedMAC) == 1
 }
 
 // requestIDMiddleware assigns a unique ID to every incoming request and

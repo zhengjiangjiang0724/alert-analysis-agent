@@ -11,28 +11,44 @@ import (
 	"github.com/cloudwego/eino/components/tool/utils"
 )
 
+// RunbookConfig holds directory settings injected into the runbook lookup tool.
+type RunbookConfig struct {
+	Dir string
+}
+
 // runbookLookupInput defines the input parameters for runbook lookup.
 type runbookLookupInput struct {
 	AlertName string `json:"alert_name" jsonschema_description:"The name of the alert to find a runbook for (e.g., HighMemoryUsage, PodCrashLooping)"`
 }
 
-// NewRunbookLookupTool creates a tool that searches for runbook documents.
+// NewRunbookLookupTool creates a runbook lookup tool using default/env configuration.
 func NewRunbookLookupTool() (tool.BaseTool, error) {
+	return NewRunbookLookupToolWithConfig(RunbookConfig{})
+}
+
+// NewRunbookLookupToolWithConfig creates a runbook lookup tool configured via
+// explicit dependency injection.
+func NewRunbookLookupToolWithConfig(cfg RunbookConfig) (tool.BaseTool, error) {
+	runbookDir := strings.TrimSpace(cfg.Dir)
+	if runbookDir == "" {
+		runbookDir = strings.TrimSpace(os.Getenv("RUNBOOK_DIR"))
+	}
+	if runbookDir == "" {
+		runbookDir = "./runbooks"
+	}
+
 	return utils.InferTool(
 		"runbook_lookup",
 		"Search for an operational runbook matching a given alert name. Returns the runbook content with remediation steps.",
-		runbookLookupHandler,
+		func(ctx context.Context, input *runbookLookupInput) (string, error) {
+			return executeRunbookLookup(ctx, runbookDir, input)
+		},
 	)
 }
 
-func runbookLookupHandler(ctx context.Context, input *runbookLookupInput) (string, error) {
-	if input.AlertName == "" {
+func executeRunbookLookup(_ context.Context, runbookDir string, input *runbookLookupInput) (string, error) {
+	if input == nil || input.AlertName == "" {
 		return "", fmt.Errorf("alert_name parameter is required")
-	}
-
-	runbookDir := os.Getenv("RUNBOOK_DIR")
-	if runbookDir == "" {
-		runbookDir = "./runbooks"
 	}
 
 	// Verify the runbook directory exists
