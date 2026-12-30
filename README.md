@@ -2,6 +2,8 @@
 
 基于 [Eino ADK](https://github.com/cloudwego/eino) 的 SRE 告警分析智能体，支持 RAG 增强、告警风暴识别、多轮对话和通知集成。
 
+> **项目定位**：个人脱敏开源原型版本，用于验证基于 CloudWeGo Eino 的告警风暴滑动窗口聚合、RAG 历史故障案例检索与只读智能排障架构（企业级实践可按需扩展为确定性 DAG 并行采集 + 独立只读 MCP Server 隔离层）。
+
 ## 功能特性
 
 ### V1 核心功能
