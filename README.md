@@ -14,7 +14,7 @@
 - **Eino ADK ReAct Agent**：基于 OpenAI 兼容模型与工具调用循环进行告警分析，严格传播事件错误与模型重试配置
 - **Prometheus 指标查询 (`prometheus_query`)**：复用连接池与响应体大小上限，支持 Bearer Token / Basic Auth / 自定义请求头
 - **Runbook 关联 (`runbook_lookup`)**：从本地 Markdown 运维手册目录检索处置步骤
-- **Kubernetes 状态工具 (`kubernetes_status`)**：**真实 `k8s.io/client-go` 集成尚未接入（规划中）**；为避免虚假健康数据误导生产根因分析，内置 Mock 默认关闭（`kubernetes.allow_mock: false`），调用时返回未配置错误；仅限本地演示时显式开启
+- **Kubernetes 只读诊断工具 (`kubernetes_status`)**：基于真实 `k8s.io/client-go` 提供严格只读（`get`/`list`）的 `pod`、`node`、`event`、`deployment` 状态诊断；采用字段白名单脱敏（严禁输出 `Env`/`EnvFrom`/`Command`/`Args`/`last-applied-configuration` 等敏感字段），内置 `max_items` 上限与 64 KiB UTF-8 安全输出截断，并提供最小权限只读 RBAC 清单 [deploy/k8s/rbac-readonly.yaml](deploy/k8s/rbac-readonly.yaml)。默认关闭（`kubernetes.enabled: false`、`kubernetes.allow_mock: false`），启用真实客户端后初始化失败直接报错，绝不静默回退 Mock
 - **安全基线**：`/api/*` 默认启用 fail-closed 鉴权（`Authorization: Bearer` / `X-API-Key`），`/webhook/alertmanager` 支持 HMAC-SHA256 验签与 Bearer 共享密钥校验，告警文本使用 `<untrusted_alert_data>` 边界隔离
 
 ### V2 增强能力
@@ -35,7 +35,7 @@ flowchart LR
     AGENT --> PROM["prometheus_query"]
     AGENT --> RB["runbook_lookup"]
     AGENT --> RAG["search_historical_cases\n(CJK + BM25 RAG)"]
-    AGENT --> K8S["kubernetes_status\n(Disabled by Default)"]
+    AGENT --> K8S["kubernetes_status\n(Read-Only client-go)"]
     AGENT <--> SESS["Session Store\n(memory / file)"]
     POOL --> NOTIFY["Policy + MultiNotifier\n(Feishu / Slack / DingTalk)"]
     HTTP --> METRICS["GET /metrics\n(Prometheus Registry)"]
@@ -129,7 +129,8 @@ alert-analysis-agent/
 │   ├── rag/                  # CJK/Unicode 分词 + BM25 本地文件检索与 RAG Tool
 │   ├── server/               # Gin HTTP Server、鉴权/验签中间件与 V1/V2 路由
 │   ├── session/              # MemoryStore / FileStore 会话存储与上下文裁剪
-│   └── tools/                # Prometheus / Runbook / Kubernetes（Mock 默认禁用）工具
+│   └── tools/                # Prometheus / Runbook / Kubernetes 只读 client-go 诊断工具
+├── deploy/k8s/               # 最小权限只读 Kubernetes RBAC 清单（rbac-readonly.yaml）
 ├── historical-alerts/        # 历史告警样例（RAG 默认目录）
 ├── incident-cases/           # 故障案例样例（RAG 默认目录）
 ├── runbooks/                 # Markdown 运维手册
@@ -149,6 +150,7 @@ alert-analysis-agent/
 | [Prometheus client_golang](https://github.com/prometheus/client_golang) | `/metrics` 指标采集与暴露 |
 | [Cobra](https://github.com/spf13/cobra) & [Viper](https://github.com/spf13/viper) | CLI 子命令与严格配置加载 |
 | [Zap](https://github.com/uber-go/zap) | 结构化日志 |
+| [client-go](https://github.com/kubernetes/client-go) | Kubernetes 只读诊断（`pods` / `nodes` / `events` / `deployments`） |
 | [golang.org/x/sync](https://pkg.go.dev/golang.org/x/sync/errgroup) | 批量分析有界并发控制 |
 
 ## 开发与验证

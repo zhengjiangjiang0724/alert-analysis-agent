@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/spf13/viper"
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/notifier"
 )
@@ -44,11 +45,15 @@ type PrometheusConfig struct {
 	Headers           map[string]string `mapstructure:"headers"`
 }
 
-// KubernetesConfig holds Kubernetes client settings.
+// KubernetesConfig holds read-only Kubernetes client settings.
 type KubernetesConfig struct {
-	Kubeconfig string `mapstructure:"kubeconfig"`
-	InCluster  bool   `mapstructure:"in_cluster"`
-	AllowMock  bool   `mapstructure:"allow_mock"`
+	Enabled    bool          `mapstructure:"enabled"`
+	Kubeconfig string        `mapstructure:"kubeconfig"`
+	InCluster  bool          `mapstructure:"in_cluster"`
+	Namespace  string        `mapstructure:"namespace"`
+	Timeout    time.Duration `mapstructure:"timeout"`
+	MaxItems   int           `mapstructure:"max_items"`
+	AllowMock  bool          `mapstructure:"allow_mock"`
 }
 
 // AuthConfig holds authentication settings for /api/* HTTP endpoints.
@@ -141,9 +146,13 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("prometheus.basic_auth_password", "")
 	v.SetDefault("prometheus.headers", map[string]string{})
 
-	// Kubernetes defaults (mock disabled by default to avoid synthetic healthy data)
+	// Kubernetes defaults (disabled by default; allow_mock strictly opt-in)
+	v.SetDefault("kubernetes.enabled", false)
 	v.SetDefault("kubernetes.kubeconfig", "")
 	v.SetDefault("kubernetes.in_cluster", false)
+	v.SetDefault("kubernetes.namespace", "default")
+	v.SetDefault("kubernetes.timeout", 10*time.Second)
+	v.SetDefault("kubernetes.max_items", 20)
 	v.SetDefault("kubernetes.allow_mock", false)
 
 	// Server defaults (API auth enabled by default — fail closed unless explicitly disabled)
@@ -251,6 +260,25 @@ func (c *Config) Validate() error {
 	}
 	if c.Prometheus.Timeout <= 0 {
 		return fmt.Errorf("prometheus.timeout must be positive, got %s", c.Prometheus.Timeout)
+	}
+
+	// Kubernetes validation
+	if c.Kubernetes.Timeout <= 0 {
+		return fmt.Errorf("kubernetes.timeout must be positive, got %s", c.Kubernetes.Timeout)
+	}
+	if c.Kubernetes.MaxItems <= 0 {
+		return fmt.Errorf("kubernetes.max_items must be positive, got %d", c.Kubernetes.MaxItems)
+	}
+	if c.Kubernetes.InCluster && strings.TrimSpace(c.Kubernetes.Kubeconfig) != "" {
+		return fmt.Errorf("kubernetes.in_cluster and kubernetes.kubeconfig cannot both be set")
+	}
+	if c.Kubernetes.Enabled && c.Kubernetes.AllowMock {
+		return fmt.Errorf("kubernetes.enabled and kubernetes.allow_mock cannot both be true")
+	}
+	if ns := strings.TrimSpace(c.Kubernetes.Namespace); ns != "" {
+		if errs := validation.IsDNS1123Label(ns); len(errs) > 0 {
+			return fmt.Errorf("kubernetes.namespace %q is invalid: %s", ns, strings.Join(errs, "; "))
+		}
 	}
 
 	// Server validation

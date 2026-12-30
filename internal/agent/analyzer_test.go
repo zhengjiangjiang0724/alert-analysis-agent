@@ -20,6 +20,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/aggregator"
 	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/config"
@@ -189,6 +190,32 @@ func TestBuildBaseTools_KubernetesMockDisabledByDefault(t *testing.T) {
 		namesWithMock = append(namesWithMock, info.Name)
 	}
 	assert.Contains(t, namesWithMock, "kubernetes_status")
+
+	// Injected real/fake kubernetes.Interface registers kubernetes_status without AllowMock.
+	cfgInjected := testConfig(t)
+	injectedTools, err := buildBaseToolsWithClient(cfgInjected, logger, fake.NewClientset())
+	require.NoError(t, err)
+	namesInjected := make([]string, 0, len(injectedTools))
+	for _, tl := range injectedTools {
+		info, infoErr := tl.Info(context.Background())
+		require.NoError(t, infoErr)
+		namesInjected = append(namesInjected, info.Name)
+	}
+	assert.Contains(t, namesInjected, "kubernetes_status")
+
+	// Enabled=true with broken kubeconfig fails fast and never falls back to mock.
+	cfgBroken := testConfig(t)
+	cfgBroken.Kubernetes.Enabled = true
+	cfgBroken.Kubernetes.Kubeconfig = filepath.Join(t.TempDir(), "missing-kubeconfig")
+	_, err = buildBaseTools(cfgBroken, logger)
+	require.Error(t, err)
+
+	// Enabled=true and AllowMock=true together must fail fast.
+	cfgAmbiguous := testConfig(t)
+	cfgAmbiguous.Kubernetes.Enabled = true
+	cfgAmbiguous.Kubernetes.AllowMock = true
+	_, err = buildBaseTools(cfgAmbiguous, logger)
+	require.Error(t, err)
 }
 
 func TestBuildAlertPrompt_UntrustedBoundaryAndSystemPrompt(t *testing.T) {

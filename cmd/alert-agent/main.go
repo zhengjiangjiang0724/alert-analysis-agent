@@ -23,6 +23,7 @@ import (
 	"github.com/spf13/cobra"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
+	"k8s.io/client-go/kubernetes"
 
 	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/agent"
 	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/config"
@@ -30,6 +31,7 @@ import (
 	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/notifier"
 	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/server"
 	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/session"
+	"github.com/zhengjiangjiang0724/alert-analysis-agent/internal/tools"
 )
 
 // Build-time variables set via ldflags.
@@ -284,6 +286,11 @@ func runServe(cmd *cobra.Command, _ []string) error {
 	// Map config.ServerConfig to server.Config.
 	serverCfg := mapServerConfig(cfg.Server)
 
+	k8sClient, err := initKubernetesClient(cfg, logger)
+	if err != nil {
+		return err
+	}
+
 	var (
 		srv      *server.Server
 		cleanups []func()
@@ -300,6 +307,7 @@ func runServe(cmd *cobra.Command, _ []string) error {
 		if err != nil {
 			return err
 		}
+		v2cfg.KubernetesClient = k8sClient
 
 		var sessionStore session.Store
 		if v2cfg.EnableSession {
@@ -334,7 +342,7 @@ func runServe(cmd *cobra.Command, _ []string) error {
 		srv = server.NewV2(v2Analyzer, v2Analyzer, sessionStore, logger, serverCfg)
 	} else {
 		// V1-only mode (backward compatible).
-		analyzer, err := agent.NewAlertAnalyzer(cfg, logger)
+		analyzer, err := agent.NewAlertAnalyzer(cfg, logger, agent.WithKubernetesClient(k8sClient))
 		if err != nil {
 			return fmt.Errorf("creating analyzer: %w", err)
 		}
@@ -467,8 +475,13 @@ func runAnalyze(alertFile string) error {
 		return fmt.Errorf("parsing alert JSON: %w", err)
 	}
 
+	k8sClient, err := initKubernetesClient(cfg, logger)
+	if err != nil {
+		return err
+	}
+
 	// Create the analyzer.
-	analyzer, err := agent.NewAlertAnalyzer(cfg, logger)
+	analyzer, err := agent.NewAlertAnalyzer(cfg, logger, agent.WithKubernetesClient(k8sClient))
 	if err != nil {
 		return fmt.Errorf("creating analyzer: %w", err)
 	}
@@ -549,6 +562,12 @@ func runChat(cmd *cobra.Command, sessionID, alertID, message string) error {
 	}
 	v2cfg.EnableSession = true
 
+	k8sClient, err := initKubernetesClient(cfg, logger)
+	if err != nil {
+		return err
+	}
+	v2cfg.KubernetesClient = k8sClient
+
 	// Create V2 analyzer.
 	v2Analyzer, err := agent.NewV2Analyzer(cfg, logger, v2cfg)
 	if err != nil {
@@ -628,6 +647,34 @@ func versionCmd() *cobra.Command {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+// initKubernetesClient builds a real read-only kubernetes.Interface when
+// cfg.Kubernetes.Enabled is true. Initialization failures fail fast without
+// falling back to mock data.
+func initKubernetesClient(cfg *config.Config, logger *zap.Logger) (kubernetes.Interface, error) {
+	if cfg == nil || !cfg.Kubernetes.Enabled {
+		return nil, nil
+	}
+	client, err := tools.NewKubernetesClient(tools.KubernetesConfig{
+		Enabled:    cfg.Kubernetes.Enabled,
+		Kubeconfig: cfg.Kubernetes.Kubeconfig,
+		InCluster:  cfg.Kubernetes.InCluster,
+		Namespace:  cfg.Kubernetes.Namespace,
+		Timeout:    cfg.Kubernetes.Timeout,
+		MaxItems:   cfg.Kubernetes.MaxItems,
+		AllowMock:  cfg.Kubernetes.AllowMock,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("initializing kubernetes client: %w", err)
+	}
+	logger.Info("kubernetes read-only client initialized",
+		zap.Bool("in_cluster", cfg.Kubernetes.InCluster),
+		zap.String("default_namespace", cfg.Kubernetes.Namespace),
+		zap.Duration("timeout", cfg.Kubernetes.Timeout),
+		zap.Int("max_items", cfg.Kubernetes.MaxItems),
+	)
+	return client, nil
+}
 
 // buildLogger creates a zap.Logger with the specified log level.
 func buildLogger(level string) (*zap.Logger, error) {
