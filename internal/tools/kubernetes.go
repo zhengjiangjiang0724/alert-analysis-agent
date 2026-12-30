@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"container/heap"
 	"context"
 	"encoding/json"
 	"errors"
@@ -45,6 +46,12 @@ const (
 	maxConditionMessageRunes = 512
 	maxStateMessageRunes     = 512
 	maxNodeTaints            = 20
+
+	// Pagination bounds for Kubernetes event listing so newest events are found
+	// across pages without allowing a pathological cluster to OOM or hang the agent.
+	defaultEventListPageSize = 500
+	maxEventListPages        = 20
+	maxEventScannedItems     = 10000
 )
 
 // ErrKubernetesNotConfigured is returned when the kubernetes_status tool is invoked
@@ -804,8 +811,45 @@ func extractNodeResources(rl corev1.ResourceList) map[string]string {
 }
 
 // ---------------------------------------------------------------------------
-// 3. Events (read-only List)
+// 3. Events (read-only List with bounded pagination & top-N newest selection)
 // ---------------------------------------------------------------------------
+
+type rankedEvent struct {
+	lastTS  time.Time
+	name    string
+	uid     string
+	summary eventSummary
+}
+
+func eventIsNewer(a, b rankedEvent) bool {
+	if !a.lastTS.Equal(b.lastTS) {
+		return a.lastTS.After(b.lastTS)
+	}
+	if a.name != b.name {
+		return a.name < b.name
+	}
+	return a.uid < b.uid
+}
+
+// eventMinHeap keeps the oldest (least-new) of the retained top-N newest events
+// at index 0 so we can bound memory to O(maxItems) while scanning across pages.
+type eventMinHeap []rankedEvent
+
+func (h eventMinHeap) Len() int           { return len(h) }
+func (h eventMinHeap) Less(i, j int) bool { return eventIsNewer(h[j], h[i]) }
+func (h eventMinHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+
+func (h *eventMinHeap) Push(x any) {
+	*h = append(*h, x.(rankedEvent))
+}
+
+func (h *eventMinHeap) Pop() any {
+	old := *h
+	n := len(old)
+	item := old[n-1]
+	*h = old[:n-1]
+	return item
+}
 
 func queryK8sEvents(
 	ctx context.Context,
@@ -824,55 +868,96 @@ func queryK8sEvents(
 		selectorSet["type"] = eventType
 	}
 
+	pageSize := defaultEventListPageSize
+	if maxItems > pageSize {
+		pageSize = maxItems
+	}
+
 	opts := metav1.ListOptions{
-		Limit: int64(maxItems),
+		Limit: int64(pageSize),
 	}
 	if len(selectorSet) > 0 {
 		opts.FieldSelector = selectorSet.AsSelector().String()
 	}
 
-	list, err := client.CoreV1().Events(namespace).List(ctx, opts)
-	if err != nil {
-		return kubernetesQueryResponse{}, fmt.Errorf("kubernetes event list in namespace %s failed: %w", namespace, err)
+	top := make(eventMinHeap, 0, maxItems)
+	seenContinue := make(map[string]struct{})
+	var (
+		pagesFetched int
+		scannedItems int
+		totalMatched int
+		scanCapped   bool
+	)
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return kubernetesQueryResponse{}, fmt.Errorf("kubernetes event list in namespace %s cancelled: %w", namespace, err)
+		}
+
+		list, err := client.CoreV1().Events(namespace).List(ctx, opts)
+		if err != nil {
+			return kubernetesQueryResponse{}, fmt.Errorf("kubernetes event list in namespace %s failed: %w", namespace, err)
+		}
+
+		pagesFetched++
+		scannedItems += len(list.Items)
+
+		// Client-side filter ensures identical behavior when fake.NewClientset ignores FieldSelector.
+		for i := range list.Items {
+			ev := &list.Items[i]
+			if involvedName != "" && ev.InvolvedObject.Name != involvedName {
+				continue
+			}
+			if kind != "" && !strings.EqualFold(ev.InvolvedObject.Kind, kind) {
+				continue
+			}
+			if eventType != "" && !strings.EqualFold(ev.Type, eventType) {
+				continue
+			}
+
+			totalMatched++
+			cand := rankedEvent{
+				lastTS:  eventLastTimestamp(ev),
+				name:    ev.Name,
+				uid:     string(ev.UID),
+				summary: sanitizeEvent(ev),
+			}
+			if len(top) < maxItems {
+				heap.Push(&top, cand)
+			} else if len(top) > 0 && eventIsNewer(cand, top[0]) {
+				top[0] = cand
+				heap.Fix(&top, 0)
+			}
+		}
+
+		nextContinue := list.Continue
+		if nextContinue == "" {
+			break
+		}
+
+		if pagesFetched >= maxEventListPages || scannedItems >= maxEventScannedItems {
+			scanCapped = true
+			break
+		}
+		if _, dup := seenContinue[nextContinue]; dup {
+			scanCapped = true
+			break
+		}
+		seenContinue[nextContinue] = struct{}{}
+		opts.Continue = nextContinue
 	}
 
-	// Client-side filter ensures identical behavior when fake.NewClientset ignores FieldSelector.
-	filtered := make([]corev1.Event, 0, len(list.Items))
-	for i := range list.Items {
-		ev := list.Items[i]
-		if involvedName != "" && ev.InvolvedObject.Name != involvedName {
-			continue
-		}
-		if kind != "" && !strings.EqualFold(ev.InvolvedObject.Kind, kind) {
-			continue
-		}
-		if eventType != "" && !strings.EqualFold(ev.Type, eventType) {
-			continue
-		}
-		filtered = append(filtered, ev)
-	}
-
-	// Sort newest first deterministically.
-	sort.Slice(filtered, func(i, j int) bool {
-		ti := eventLastTimestamp(&filtered[i])
-		tj := eventLastTimestamp(&filtered[j])
-		if !ti.Equal(tj) {
-			return ti.After(tj)
-		}
-		return filtered[i].Name < filtered[j].Name
+	// Sort retained top-N newest first deterministically.
+	sort.Slice(top, func(i, j int) bool {
+		return eventIsNewer(top[i], top[j])
 	})
 
-	truncated := list.Continue != ""
-	if len(filtered) > maxItems {
-		filtered = filtered[:maxItems]
-		truncated = true
+	items := make([]eventSummary, 0, len(top))
+	for i := range top {
+		items = append(items, top[i].summary)
 	}
 
-	items := make([]eventSummary, 0, len(filtered))
-	for i := range filtered {
-		items = append(items, sanitizeEvent(&filtered[i]))
-	}
-
+	truncated := scanCapped || totalMatched > maxItems
 	resp := kubernetesQueryResponse{
 		ResourceType: "event",
 		Namespace:    namespace,
@@ -880,8 +965,17 @@ func queryK8sEvents(
 		Truncated:    truncated,
 		Items:        items,
 	}
-	if truncated {
-		resp.Notice = fmt.Sprintf("results capped at max_items=%d; narrow query with name, kind, or event_type", maxItems)
+	switch {
+	case scanCapped:
+		resp.Notice = fmt.Sprintf(
+			"event pagination capped after scanning %d events (%d pages); showing newest %d matched events from scanned pages; narrow query with name, kind, or event_type",
+			scannedItems, pagesFetched, len(items),
+		)
+	case totalMatched > maxItems:
+		resp.Notice = fmt.Sprintf(
+			"results capped at max_items=%d (matched %d events across %d page(s)); narrow query with name, kind, or event_type",
+			maxItems, totalMatched, pagesFetched,
+		)
 	}
 	return resp, nil
 }

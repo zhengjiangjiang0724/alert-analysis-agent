@@ -332,6 +332,202 @@ func TestKubernetesTool_EventQueryOrderingFilteringAndUTF8Truncation(t *testing.
 	assert.Equal(t, "BackOff", resp.Items[1].Reason)
 }
 
+func TestKubernetesTool_EventPaginationNewestAcrossPagesAndBounds(t *testing.T) {
+	base := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
+
+	t.Run("follows Continue tokens and selects newest max_items across pages", func(t *testing.T) {
+		client := fake.NewClientset()
+		var seenTokens []string
+
+		client.PrependReactor("list", "events", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			listAction, ok := action.(k8stesting.ListActionImpl)
+			require.True(t, ok, "expected ListActionImpl to inspect Continue token")
+			token := listAction.GetListOptions().Continue
+			seenTokens = append(seenTokens, token)
+
+			switch token {
+			case "":
+				// Page 1 contains only older events.
+				return true, &corev1.EventList{
+					ListMeta: metav1.ListMeta{Continue: "page-2"},
+					Items: []corev1.Event{
+						{
+							ObjectMeta:     metav1.ObjectMeta{Name: "ev-p1-old1", Namespace: "prod"},
+							InvolvedObject: corev1.ObjectReference{Kind: "Pod", Name: "api-0"},
+							Reason:         "OldEvent1",
+							Type:           corev1.EventTypeWarning,
+							Count:          1,
+							LastTimestamp:  metav1.NewTime(base.Add(-30 * time.Minute)),
+						},
+						{
+							ObjectMeta:     metav1.ObjectMeta{Name: "ev-p1-old2", Namespace: "prod"},
+							InvolvedObject: corev1.ObjectReference{Kind: "Pod", Name: "api-0"},
+							Reason:         "OldEvent2",
+							Type:           corev1.EventTypeWarning,
+							Count:          1,
+							LastTimestamp:  metav1.NewTime(base.Add(-20 * time.Minute)),
+						},
+					},
+				}, nil
+			case "page-2":
+				// Page 2 has a newer event and one that ties with page 3 on timestamp (tie-break by Name ascending).
+				return true, &corev1.EventList{
+					ListMeta: metav1.ListMeta{Continue: "page-3"},
+					Items: []corev1.Event{
+						{
+							ObjectMeta:     metav1.ObjectMeta{Name: "ev-tie-b", Namespace: "prod"},
+							InvolvedObject: corev1.ObjectReference{Kind: "Pod", Name: "api-0"},
+							Reason:         "TieSecond",
+							Type:           corev1.EventTypeWarning,
+							Count:          2,
+							LastTimestamp:  metav1.NewTime(base.Add(-5 * time.Minute)),
+						},
+						{
+							ObjectMeta:     metav1.ObjectMeta{Name: "ev-p2-newer", Namespace: "prod"},
+							InvolvedObject: corev1.ObjectReference{Kind: "Pod", Name: "api-0"},
+							Reason:         "RecentBackOff",
+							Type:           corev1.EventTypeWarning,
+							Count:          4,
+							LastTimestamp:  metav1.NewTime(base.Add(-2 * time.Minute)),
+						},
+					},
+				}, nil
+			case "page-3":
+				// Page 3 has the newest failure event plus a timestamp-tied event with smaller Name ("ev-tie-a" < "ev-tie-b").
+				return true, &corev1.EventList{
+					Items: []corev1.Event{
+						{
+							ObjectMeta:     metav1.ObjectMeta{Name: "ev-tie-a", Namespace: "prod"},
+							InvolvedObject: corev1.ObjectReference{Kind: "Pod", Name: "api-0"},
+							Reason:         "TieFirst",
+							Type:           corev1.EventTypeWarning,
+							Count:          3,
+							LastTimestamp:  metav1.NewTime(base.Add(-5 * time.Minute)),
+						},
+						{
+							ObjectMeta:     metav1.ObjectMeta{Name: "ev-p3-newest", Namespace: "prod"},
+							InvolvedObject: corev1.ObjectReference{Kind: "Pod", Name: "api-0"},
+							Reason:         "OOMKilling",
+							Type:           corev1.EventTypeWarning,
+							Count:          7,
+							LastTimestamp:  metav1.NewTime(base.Add(-30 * time.Second)),
+						},
+					},
+				}, nil
+			default:
+				return true, nil, fmt.Errorf("unexpected continue token %q", token)
+			}
+		})
+
+		inv := mustInvokableK8sTool(t, client, KubernetesConfig{
+			Namespace: "prod",
+			MaxItems:  3,
+		})
+
+		out, err := inv.InvokableRun(context.Background(), `{"resource_type":"event","namespace":"prod","name":"api-0","event_type":"Warning"}`)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"", "page-2", "page-3"}, seenTokens, "must follow all continuation tokens")
+
+		var resp struct {
+			Count     int            `json:"count"`
+			Truncated bool           `json:"truncated"`
+			Notice    string         `json:"notice"`
+			Items     []eventSummary `json:"items"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(out), &resp))
+		assert.True(t, resp.Truncated)
+		assert.Contains(t, resp.Notice, "max_items=3")
+		assert.Equal(t, 3, resp.Count)
+		require.Len(t, resp.Items, 3)
+
+		// Must return newest 3 across all 3 pages with deterministic tie-break.
+		assert.Equal(t, "OOMKilling", resp.Items[0].Reason)
+		assert.Equal(t, "RecentBackOff", resp.Items[1].Reason)
+		assert.Equal(t, "TieFirst", resp.Items[2].Reason)
+	})
+
+	t.Run("caps pagination at maxEventListPages and surfaces truncated notice", func(t *testing.T) {
+		client := fake.NewClientset()
+		var pagesServed int
+
+		client.PrependReactor("list", "events", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			pagesServed++
+			return true, &corev1.EventList{
+				ListMeta: metav1.ListMeta{Continue: fmt.Sprintf("page-%d", pagesServed+1)},
+				Items: []corev1.Event{
+					{
+						ObjectMeta:     metav1.ObjectMeta{Name: fmt.Sprintf("ev-%03d", pagesServed), Namespace: "prod"},
+						InvolvedObject: corev1.ObjectReference{Kind: "Pod", Name: "busy-pod"},
+						Reason:         fmt.Sprintf("Reason-%03d", pagesServed),
+						Type:           corev1.EventTypeWarning,
+						Count:          1,
+						LastTimestamp:  metav1.NewTime(base.Add(time.Duration(pagesServed) * time.Second)),
+					},
+				},
+			}, nil
+		})
+
+		inv := mustInvokableK8sTool(t, client, KubernetesConfig{
+			Namespace: "prod",
+			MaxItems:  2,
+		})
+
+		out, err := inv.InvokableRun(context.Background(), `{"resource_type":"event","namespace":"prod","name":"busy-pod"}`)
+		require.NoError(t, err)
+		assert.Equal(t, maxEventListPages, pagesServed, "pagination must stop cleanly at maxEventListPages")
+
+		var resp struct {
+			Count     int            `json:"count"`
+			Truncated bool           `json:"truncated"`
+			Notice    string         `json:"notice"`
+			Items     []eventSummary `json:"items"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(out), &resp))
+		assert.True(t, resp.Truncated)
+		assert.Contains(t, resp.Notice, "pagination capped")
+		require.Len(t, resp.Items, 2)
+		assert.Equal(t, fmt.Sprintf("Reason-%03d", maxEventListPages), resp.Items[0].Reason)
+		assert.Equal(t, fmt.Sprintf("Reason-%03d", maxEventListPages-1), resp.Items[1].Reason)
+	})
+
+	t.Run("stops pagination when context cancels between pages", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		client := fake.NewClientset()
+		var pagesServed int
+
+		client.PrependReactor("list", "events", func(k8stesting.Action) (bool, runtime.Object, error) {
+			pagesServed++
+			// Cancel context right after page 1 returns a continuation token.
+			cancel()
+			return true, &corev1.EventList{
+				ListMeta: metav1.ListMeta{Continue: "page-2"},
+				Items: []corev1.Event{
+					{
+						ObjectMeta:     metav1.ObjectMeta{Name: "ev-p1", Namespace: "prod"},
+						InvolvedObject: corev1.ObjectReference{Kind: "Pod", Name: "api-0"},
+						Reason:         "Page1Event",
+						Type:           corev1.EventTypeWarning,
+						LastTimestamp:  metav1.NewTime(base),
+					},
+				},
+			}, nil
+		})
+
+		inv := mustInvokableK8sTool(t, client, KubernetesConfig{
+			Namespace: "prod",
+			MaxItems:  5,
+		})
+
+		out, err := inv.InvokableRun(ctx, `{"resource_type":"event","namespace":"prod","name":"api-0"}`)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.Empty(t, out)
+		assert.Equal(t, 1, pagesServed, "must not request page 2 after context cancellation")
+	})
+}
+
 func TestKubernetesTool_DeploymentQueryStalledRollout(t *testing.T) {
 	now := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
 	replicas := int32(3)
