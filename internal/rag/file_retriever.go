@@ -622,16 +622,6 @@ func computeBM25Score(keywords []string, item indexedDoc, entry *cacheEntry) flo
 	return score
 }
 
-// computeScore returns a single-document relevance score for doc given the
-// query keywords using exact token matching (kept for direct callers/tests).
-func computeScore(keywords []string, doc Document) float64 {
-	if len(keywords) == 0 {
-		return 0
-	}
-	entry := buildCacheEntry([]Document{doc})
-	return computeBM25Score(keywords, entry.docs[0], entry)
-}
-
 // extractKeywords tokenizes a query into deduplicated, meaningful search tokens
 // supporting both ASCII words and CJK bigrams/tokens.
 func extractKeywords(query string) []string {

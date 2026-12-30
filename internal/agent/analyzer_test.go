@@ -221,14 +221,12 @@ func TestBuildAlertPrompt_UntrustedBoundaryAndSystemPrompt(t *testing.T) {
 func countOccurrences(s, substr string) int {
 	count := 0
 	for idx := 0; ; {
-		pos := len(s)
-		if i := indexFrom(s, substr, idx); i >= 0 {
-			pos = i
-			count++
-			idx = pos + len(substr)
-		} else {
+		i := indexFrom(s, substr, idx)
+		if i < 0 {
 			break
 		}
+		count++
+		idx = i + len(substr)
 	}
 	return count
 }

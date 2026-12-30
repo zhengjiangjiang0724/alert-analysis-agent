@@ -340,32 +340,32 @@ func FormatAnalysisResult(result *model.AnalysisResult) string {
 	var b strings.Builder
 
 	if result.Alert != nil {
-		b.WriteString(fmt.Sprintf("Alert: %s (Severity: %s)\n", result.Alert.AlertName, result.Alert.Severity))
-		b.WriteString(fmt.Sprintf("  Namespace: %s\n", result.Alert.Namespace))
-		b.WriteString(fmt.Sprintf("  Pod: %s\n", result.Alert.Pod))
-		b.WriteString(fmt.Sprintf("  Node: %s\n", result.Alert.Node))
-		b.WriteString(fmt.Sprintf("  Duration: %s\n", result.Alert.Duration().Round(time.Second)))
+		fmt.Fprintf(&b, "Alert: %s (Severity: %s)\n", result.Alert.AlertName, result.Alert.Severity)
+		fmt.Fprintf(&b, "  Namespace: %s\n", result.Alert.Namespace)
+		fmt.Fprintf(&b, "  Pod: %s\n", result.Alert.Pod)
+		fmt.Fprintf(&b, "  Node: %s\n", result.Alert.Node)
+		fmt.Fprintf(&b, "  Duration: %s\n", result.Alert.Duration().Round(time.Second))
 	}
 
-	b.WriteString(fmt.Sprintf("\nSeverity Assessment: %s\n", result.SeverityAssessment))
-	b.WriteString(fmt.Sprintf("Root Cause Hypothesis: %s\n", result.RootCauseHypothesis))
+	fmt.Fprintf(&b, "\nSeverity Assessment: %s\n", result.SeverityAssessment)
+	fmt.Fprintf(&b, "Root Cause Hypothesis: %s\n", result.RootCauseHypothesis)
 
 	if len(result.RelatedMetrics) > 0 {
 		b.WriteString("\nRelated Metrics:\n")
 		for _, m := range result.RelatedMetrics {
-			b.WriteString(fmt.Sprintf("  - %s\n", m))
+			fmt.Fprintf(&b, "  - %s\n", m)
 		}
 	}
 
 	if len(result.SuggestedActions) > 0 {
 		b.WriteString("\nSuggested Actions:\n")
 		for i, action := range result.SuggestedActions {
-			b.WriteString(fmt.Sprintf("  %d. %s\n", i+1, action))
+			fmt.Fprintf(&b, "  %d. %s\n", i+1, action)
 		}
 	}
 
-	b.WriteString(fmt.Sprintf("\nConfidence Score: %.0f%%\n", result.ConfidenceScore*100))
-	b.WriteString(fmt.Sprintf("Analysis Time: %s\n", result.AnalysisTime.Format(time.RFC3339)))
+	fmt.Fprintf(&b, "\nConfidence Score: %.0f%%\n", result.ConfidenceScore*100)
+	fmt.Fprintf(&b, "Analysis Time: %s\n", result.AnalysisTime.Format(time.RFC3339))
 
 	return b.String()
 }

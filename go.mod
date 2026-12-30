@@ -1,6 +1,6 @@
 module github.com/zhengjiangjiang0724/alert-analysis-agent
 
-go 1.26.0
+go 1.26.12
 
 require (
 	github.com/cloudwego/eino v0.8.13
